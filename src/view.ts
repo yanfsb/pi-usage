@@ -301,7 +301,7 @@ export class UsageView implements Component {
         }
       } else if (row.kind === "item") {
         lines.push(...this.renderItem(row, i === (this.detail ? this.detailSelected : this.selected), width, bold, dim, accent));
-      } else {
+      } else if (row.kind === "info") {
         lines.push(dim(row.text));
       }
       prev = row;

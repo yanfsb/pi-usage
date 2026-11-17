@@ -8,10 +8,12 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   decodeChatgptIdToken,
+  parseAntigravityQuotaJson,
   parseCodexUsageJson,
   parseGoUsageJson,
   parseXaiApiKeyJson,
   parseXaiBillingJson,
+  type AntigravityQuota,
   type CodexQuota,
   type GoQuota,
   type XaiQuota,
@@ -415,4 +417,93 @@ export async function fetchXaiUsage(creds: XaiCreds): Promise<XaiQuota> {
     if (fresh) quota = await fetchXaiBilling(fresh);
   }
   return quota;
+}
+
+export const ANTIGRAVITY_KEY_HINT =
+  "No Antigravity auth — run `/login antigravity`";
+
+const ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
+const ANTIGRAVITY_USER_AGENT = "antigravity/cli/1.5.5 (aidev_client; auth_method=consumer)";
+
+export interface AntigravityCreds {
+  accessToken: string;
+  projectId: string;
+}
+
+export interface AntigravityAuthRegistry {
+  getApiKeyForProvider(provider: string): Promise<string | undefined>;
+}
+
+/** Resolve Antigravity credentials exclusively through Pi's modelRegistry
+ * auth surface (which owns auth.json and locked OAuth refresh). */
+export async function resolveAntigravityCreds(
+  registry?: AntigravityAuthRegistry,
+): Promise<AntigravityCreds | null> {
+  if (!registry || typeof registry.getApiKeyForProvider !== "function") return null;
+  try {
+    const raw = await registry.getApiKeyForProvider("antigravity");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const token = typeof parsed?.token === "string" && parsed.token !== "" ? parsed.token : undefined;
+    const projectId = typeof parsed?.projectId === "string" && parsed.projectId !== "" ? parsed.projectId : undefined;
+    if (!token || !projectId) return null;
+    return { accessToken: token, projectId };
+  } catch {
+    return null;
+  }
+}
+
+/** Fetch Google Antigravity quota pools from `/v1internal:fetchAvailableModels`
+ * (and best-effort tier info from `/v1internal:loadCodeAssist`). */
+export async function fetchAntigravityUsage(
+  creds: AntigravityCreds,
+  fetchImpl: typeof fetch = fetch,
+): Promise<AntigravityQuota> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const headers = {
+    Authorization: `Bearer ${creds.accessToken}`,
+    "Content-Type": "application/json",
+    "User-Agent": ANTIGRAVITY_USER_AGENT,
+  };
+  try {
+    const [modelsRes, assistData] = await Promise.all([
+      fetchImpl(`${ANTIGRAVITY_ENDPOINT}/v1internal:fetchAvailableModels`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ project: creds.projectId }),
+        signal: controller.signal,
+      }),
+      fetchImpl(`${ANTIGRAVITY_ENDPOINT}/v1internal:loadCodeAssist`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
+        signal: controller.signal,
+      })
+        .then(async (res) => (res.ok ? await res.json() : undefined))
+        .catch(() => undefined),
+    ]);
+    if (modelsRes.status === 401) {
+      return { source: "unavailable", error: "Antigravity token expired — run `/login antigravity` to refresh" };
+    }
+    if (modelsRes.status === 403) {
+      return { source: "unavailable", error: "Antigravity account cannot access quota (403)" };
+    }
+    if (!modelsRes.ok) {
+      return { source: "unavailable", error: `Antigravity quota endpoint returned HTTP ${modelsRes.status}` };
+    }
+    const parsed = parseAntigravityQuotaJson(await modelsRes.json(), assistData);
+    if (!parsed || parsed.source !== "live") {
+      return { source: "unavailable", error: "Unexpected response from the Antigravity quota endpoint" };
+    }
+    return parsed;
+  } catch (err) {
+    const aborted = err instanceof Error && err.name === "AbortError";
+    return {
+      source: "unavailable",
+      error: aborted ? "Antigravity quota request timed out" : "Could not reach the Antigravity quota endpoint",
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }

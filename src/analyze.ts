@@ -1593,10 +1593,149 @@ export function parseXaiApiKeyJson(value: unknown): XaiQuota | null {
   return { source: "live", mode: "api", label: name, windows, notes };
 }
 
+export interface AntigravityWindow {
+  title: string;
+  /** 0..100 used percent. */
+  percent: number;
+  usedText: string;
+  /** Epoch ms of the next reset, when the server reports one. */
+  resetsAtMs?: number;
+}
+
+export type AntigravityQuota =
+  | {
+      source: "live";
+      planType?: string;
+      windows: AntigravityWindow[];
+      notes: string[];
+    }
+  | { source: "unavailable"; error?: string };
+
+function antigravityPoolFamily(modelId: string, displayName?: string): string {
+  const lower = modelId.toLowerCase();
+  if (lower.startsWith("gemini-") && lower.includes("flash")) return "Gemini Flash pool";
+  if (lower.startsWith("gemini-") && lower.includes("pro")) return "Gemini Pro pool";
+  if (lower.startsWith("gemini-")) return "Gemini pool";
+  if (lower.startsWith("claude-")) return "Claude pool";
+  if (lower.startsWith("gpt-oss")) return "GPT-OSS pool";
+  return displayName ?? modelId;
+}
+
+function parseAntigravityTier(assistValue: unknown): string | undefined {
+  if (!assistValue || typeof assistValue !== "object") return undefined;
+  const record = assistValue as Record<string, unknown>;
+  for (const key of ["paidTier", "currentTier"]) {
+    const tier = record[key];
+    if (typeof tier === "string" && tier.trim() !== "") return tier.trim();
+    if (tier && typeof tier === "object") {
+      const t = tier as Record<string, unknown>;
+      const name = typeof t.name === "string" && t.name.trim() !== "" ? t.name.trim() : undefined;
+      const id = typeof t.id === "string" && t.id.trim() !== "" ? t.id.trim() : undefined;
+      if (name ?? id) return name ?? id;
+    }
+  }
+  return undefined;
+}
+
+/** Parse `/v1internal:fetchAvailableModels` (and optional `/v1internal:loadCodeAssist`)
+ * responses from Google Antigravity. Groups models sharing identical server-reported
+ * `(family, remainingFraction, resetTime)` into shared pools, distinguishes missing
+ * quota fields (unknown) from 0 remainingFraction (exhausted), and labels subscription
+ * usage vs API-equivalent cost estimates. */
+export function parseAntigravityQuotaJson(modelsValue: unknown, assistValue?: unknown): AntigravityQuota | null {
+  if (!modelsValue || typeof modelsValue !== "object") return null;
+  const root = modelsValue as Record<string, unknown>;
+  const modelsRaw = root.models;
+  if (!modelsRaw || typeof modelsRaw !== "object" || Array.isArray(modelsRaw)) return null;
+
+  const entries = Object.entries(modelsRaw as Record<string, unknown>).filter(([id, info]) => {
+    if (!info || typeof info !== "object" || Array.isArray(info)) return false;
+    if (!/^[a-z0-9][a-z0-9_.-]*$/i.test(id) || /^(MODEL_|chat_|tab_)/i.test(id) || /image/i.test(id)) return false;
+    const rec = info as Record<string, unknown>;
+    return rec.isInternal !== true && rec.disabled !== true && rec.apiProvider !== "API_PROVIDER_INTERNAL";
+  });
+
+  const planType = parseAntigravityTier(assistValue);
+  if (entries.length === 0 && !planType) return null;
+
+  interface PoolCandidate {
+    family: string;
+    labels: string[];
+    remainingFraction: number;
+    resetsAtMs?: number;
+  }
+
+  const pools = new Map<string, PoolCandidate>();
+  let unknownQuotaCount = 0;
+
+  for (const [modelId, rawInfo] of entries) {
+    const info = rawInfo as Record<string, unknown>;
+    const displayName = [info.displayName, info.label, info.modelName].find(
+      (v): v is string => typeof v === "string" && v.trim() !== "",
+    );
+    const label = displayName ?? modelId;
+    const family = antigravityPoolFamily(modelId, displayName);
+    const qi = info.quotaInfo && typeof info.quotaInfo === "object" ? (info.quotaInfo as Record<string, unknown>) : undefined;
+    const remRaw = qi ? finiteNumber(qi.remainingFraction) : undefined;
+    if (remRaw === undefined) {
+      unknownQuotaCount += 1;
+      continue;
+    }
+    const remainingFraction = Math.min(1, Math.max(0, remRaw));
+    const resetsAtMs = qi ? isoToMs(qi.resetTime) : undefined;
+    const key = `${family}:${remainingFraction.toFixed(4)}:${resetsAtMs ?? "none"}`;
+    const existing = pools.get(key);
+    if (existing) {
+      existing.labels.push(label);
+    } else {
+      pools.set(key, { family, labels: [label], remainingFraction, resetsAtMs });
+    }
+  }
+
+  const windows: AntigravityWindow[] = [];
+  for (const pool of pools.values()) {
+    const usedPercent = Math.min(100, Math.max(0, (1 - pool.remainingFraction) * 100));
+    const remainingPct = Math.max(0, 100 - Math.floor(usedPercent));
+    const title = pool.labels.length > 1 ? pool.family : pool.labels[0]!;
+    const usedText =
+      pool.remainingFraction <= 0
+        ? "100% used · exhausted"
+        : `${Math.floor(usedPercent)}% used · ${remainingPct}% left`;
+    windows.push({
+      title,
+      percent: usedPercent,
+      usedText,
+      resetsAtMs: pool.resetsAtMs,
+    });
+  }
+
+  const notes: string[] = [];
+  if (unknownQuotaCount > 0) {
+    notes.push(
+      windows.length === 0
+        ? `${unknownQuotaCount} model${unknownQuotaCount === 1 ? "" : "s"} available — quota remaining unknown (not reported by server)`
+        : `${unknownQuotaCount} model${unknownQuotaCount === 1 ? "" : "s"} with unknown quota remaining`,
+    );
+  }
+  notes.push(
+    planType
+      ? `Plan: ${planType} · Subscription quota (Usage tab $ are API-equivalent estimates)`
+      : "Subscription quota — Usage tab $ amounts are API-equivalent estimates",
+  );
+
+  return {
+    source: "live",
+    ...(planType ? { planType } : {}),
+    windows,
+    notes,
+  };
+}
+
 export interface QuotaRowData {
   codex: CodexQuota;
   go: GoQuota;
   xai: XaiQuota;
+  antigravity?: AntigravityQuota;
   /** Whether any opencode (Zen free tier) model shows usage in this project. */
   zenUsed: boolean;
   nowMs: number;
@@ -1674,6 +1813,24 @@ export function buildQuotaRows(data: QuotaRowData): UsageRow[] {
     for (const note of xai.notes) rows.push({ kind: "info", text: note });
   } else {
     rows.push({ kind: "info", text: xai.error ?? "xAI quota unavailable." });
+  }
+
+  const antigravity = data.antigravity ?? { source: "unavailable" as const };
+  rows.push({ kind: "section", label: "Antigravity (Google)" });
+  if (antigravity.source === "live") {
+    for (const window of antigravity.windows) {
+      rows.push(
+        quotaLimitRow(
+          window.title,
+          pct(window.percent),
+          window.usedText,
+          window.resetsAtMs !== undefined ? formatResetsAt(window.resetsAtMs, nowMs) : "reset unknown",
+        ),
+      );
+    }
+    for (const note of antigravity.notes) rows.push({ kind: "info", text: note });
+  } else {
+    rows.push({ kind: "info", text: antigravity.error ?? "Antigravity quota unavailable." });
   }
 
   if (data.zenUsed) {

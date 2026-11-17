@@ -21,6 +21,8 @@ import {
   type ViewData,
 } from "./analyze.ts";
 import {
+  ANTIGRAVITY_KEY_HINT,
+  fetchAntigravityUsage,
   fetchCodexUsage,
   fetchGoUsage,
   fetchXaiUsage,
@@ -28,6 +30,7 @@ import {
   findGoApiKey,
   findXaiCreds,
   GO_KEY_HINT,
+  resolveAntigravityCreds,
   XAI_KEY_HINT,
 } from "./providers.ts";
 import { UsageView } from "./view.ts";
@@ -182,7 +185,8 @@ export default function usageExtension(pi: ExtensionAPI): void {
         const codexCreds = findCodexCreds();
         const goKey = findGoApiKey();
         const xaiCreds = findXaiCreds();
-        const [codex, go, xai] = await Promise.all([
+        const antigravityCreds = await resolveAntigravityCreds(ctx.modelRegistry);
+        const [codex, go, xai, antigravity] = await Promise.all([
           codexCreds
             ? fetchCodexUsage(codexCreds)
             : Promise.resolve({
@@ -195,8 +199,11 @@ export default function usageExtension(pi: ExtensionAPI): void {
           xaiCreds
             ? fetchXaiUsage(xaiCreds)
             : Promise.resolve({ source: "unavailable" as const, error: XAI_KEY_HINT }),
+          antigravityCreds
+            ? fetchAntigravityUsage(antigravityCreds)
+            : Promise.resolve({ source: "unavailable" as const, error: ANTIGRAVITY_KEY_HINT }),
         ]);
-        return { codex, go, xai, zenUsed, nowMs: Date.now() };
+        return { codex, go, xai, antigravity, zenUsed, nowMs: Date.now() };
       };
 
       await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {

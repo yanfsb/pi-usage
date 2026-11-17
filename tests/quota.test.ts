@@ -7,13 +7,15 @@ import {
   formatResetsAt,
   GO_PLAN_LIMITS,
   mergeReports,
+  parseAntigravityQuotaJson,
   parseCodexUsageJson,
   parseGoUsageJson,
   parseXaiApiKeyJson,
   parseXaiBillingJson,
   TAB_LABELS,
 } from "../src/analyze.ts";
-import type { CodexQuota, GoQuota, QuotaRowData, UsageRow, XaiQuota } from "../src/analyze.ts";
+import type { AntigravityQuota, CodexQuota, GoQuota, QuotaRowData, UsageRow, XaiQuota } from "../src/analyze.ts";
+import { fetchAntigravityUsage, resolveAntigravityCreds } from "../src/providers.ts";
 
 const b64url = (s: string): string => Buffer.from(s).toString("base64url");
 const jwt = (payload: Record<string, unknown>): string => `${b64url("{}")}.${b64url(JSON.stringify(payload))}.${b64url("sig")}`;
@@ -241,6 +243,98 @@ describe("xAI quota parsing", () => {
   });
 });
 
+describe("antigravity quota parsing and fetch", () => {
+  test("groups shared model pools, distinguishes unknown vs exhausted quota, and labels subscription estimates", () => {
+    const quota = parseAntigravityQuotaJson(
+      {
+        models: {
+          "gemini-3.8-flash-low": {
+            displayName: "Gemini 3.8 Flash",
+            quotaInfo: { remainingFraction: 0.75, resetTime: "2026-08-17T15:00:00.000Z" },
+          },
+          "gemini-3.7-flash-low": {
+            displayName: "Gemini 3.7 Flash",
+            quotaInfo: { remainingFraction: 0.75, resetTime: "2026-08-17T15:00:00.000Z" },
+          },
+          "claude-sonnet-4-6": {
+            displayName: "Claude Sonnet 4.6",
+            quotaInfo: { remainingFraction: 0, resetTime: "2026-08-17T16:00:00.000Z" },
+          },
+          "gpt-oss-120b-medium": {
+            displayName: "GPT-OSS 120B",
+            quotaInfo: {},
+          },
+          "chat_internal": {
+            isInternal: true,
+            quotaInfo: { remainingFraction: 0.5 },
+          },
+        },
+      },
+      { currentTier: { name: "Standard" } },
+    );
+
+    expect(quota).not.toBeNull();
+    expect(quota).toMatchObject({
+      source: "live",
+      planType: "Standard",
+      windows: [
+        {
+          title: "Gemini Flash pool",
+          percent: 25,
+          usedText: "25% used · 75% left",
+          resetsAtMs: Date.parse("2026-08-17T15:00:00.000Z"),
+        },
+        {
+          title: "Claude Sonnet 4.6",
+          percent: 100,
+          usedText: "100% used · exhausted",
+          resetsAtMs: Date.parse("2026-08-17T16:00:00.000Z"),
+        },
+      ],
+      notes: [
+        "1 model with unknown quota remaining",
+        "Plan: Standard · Subscription quota (Usage tab $ are API-equivalent estimates)",
+      ],
+    });
+  });
+
+  test("resolves credentials via Pi modelRegistry and fetches quota safely", async () => {
+    const creds = await resolveAntigravityCreds({
+      getApiKeyForProvider: async (provider) =>
+        provider === "antigravity"
+          ? JSON.stringify({ token: "synthetic-token", projectId: "synthetic-project" })
+          : undefined,
+    });
+    expect(creds).toEqual({ accessToken: "synthetic-token", projectId: "synthetic-project" });
+    expect(await resolveAntigravityCreds(undefined)).toBeNull();
+
+    const live = await fetchAntigravityUsage(creds!, async (input) => {
+      if (String(input).includes("fetchAvailableModels")) {
+        return Response.json({
+          models: {
+            "gemini-3.8-flash-low": {
+              displayName: "Gemini 3.8 Flash",
+              quotaInfo: { remainingFraction: 0.6, resetTime: "2026-08-17T14:00:00.000Z" },
+            },
+          },
+        });
+      }
+      return Response.json({ currentTier: { name: "Pro" } });
+    });
+    expect(live).toMatchObject({
+      source: "live",
+      planType: "Pro",
+      windows: [{ title: "Gemini 3.8 Flash", percent: 40, usedText: "40% used · 60% left" }],
+    });
+
+    const expired = await fetchAntigravityUsage(creds!, async () => new Response("unauthorized", { status: 401 }));
+    expect(expired).toEqual({
+      source: "unavailable",
+      error: "Antigravity token expired — run `/login antigravity` to refresh",
+    });
+  });
+});
+
 describe("quota rows", () => {
   const codexLive: CodexQuota = {
     planType: "Pro",
@@ -266,6 +360,7 @@ describe("quota rows", () => {
   };
   const goUnavailable: GoQuota = { source: "unavailable", windows: [], error: "No OpenCode Go API key" };
   const xaiUnavailable: XaiQuota = { source: "unavailable", error: "No xAI auth" };
+  const antigravityUnavailable: AntigravityQuota = { source: "unavailable", error: "No Antigravity auth" };
   const xaiLive: XaiQuota = {
     source: "live",
     mode: "subscription",
@@ -280,8 +375,14 @@ describe("quota rows", () => {
     notes: ["Prepaid: $12.50 remaining"],
   };
 
-  const quotaRows = (codex: CodexQuota, go: GoQuota, zenUsed = false, xai: XaiQuota = xaiUnavailable): UsageRow[] =>
-    buildQuotaRows({ codex, go, xai, zenUsed, nowMs: NOW } satisfies QuotaRowData);
+  const quotaRows = (
+    codex: CodexQuota,
+    go: GoQuota,
+    zenUsed = false,
+    xai: XaiQuota = xaiUnavailable,
+    antigravity: AntigravityQuota = antigravityUnavailable,
+  ): UsageRow[] =>
+    buildQuotaRows({ codex, go, xai, antigravity, zenUsed, nowMs: NOW } satisfies QuotaRowData);
 
   test("renders live Codex + Go windows with plan identity and credits", () => {
     const rows = quotaRows(codexLive, goLive);
@@ -289,6 +390,7 @@ describe("quota rows", () => {
       "Codex (ChatGPT subscription)",
       "OpenCode Go",
       "xAI (Grok)",
+      "Antigravity (Google)",
     ]);
     const quota = rows.filter((r) => r.kind === "quota");
     expect(quota).toHaveLength(4);
@@ -313,6 +415,7 @@ describe("quota rows", () => {
     expect(info).toContain("Codex token expired — run `codex login`");
     expect(info).toContain("No OpenCode Go API key");
     expect(info).toContain("No xAI auth");
+    expect(info).toContain("No Antigravity auth");
   });
 
   test("renders live xAI subscription windows and prepaid notes", () => {
