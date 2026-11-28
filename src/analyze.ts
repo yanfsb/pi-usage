@@ -908,7 +908,7 @@ export function widenSeries(values: readonly number[], columnsPerDay: number): n
 /** Never stretch a day across the whole terminal — empty days become a sea of spaces. */
 export function chartColumnsPerDay(dayCount: number, chartWidth: number): number {
   if (dayCount <= 0 || chartWidth <= 0) return 1;
-  return Math.min(6, Math.max(1, Math.floor(chartWidth / dayCount)));
+  return Math.min(24, Math.max(1, Math.floor(chartWidth / dayCount)));
 }
 
 /** Drop leading all-zero days so a single spike is not glued to the right edge. */
@@ -1124,7 +1124,8 @@ export function buildViewRows(
   const rows: UsageRow[] = [];
   const nowMs = options?.nowMs ?? Date.now();
   const period = options?.period ?? "7d";
-  const weeks = activityHeatmap(options?.heatmapByDay ?? report.byDay, heatmapWeekCount(period), nowMs);
+  const weekCount = options?.heatmapByDay ? heatmapWeekCount("all") : heatmapWeekCount(period);
+  const weeks = activityHeatmap(options?.heatmapByDay ?? report.byDay, weekCount, nowMs);
   if (weeks.some((week) => week.levels.some((level) => level > 0))) {
     rows.push({ kind: "heatmap", title: "", weeks });
   }
@@ -1149,7 +1150,8 @@ export function buildModelViewRows(
     values: dates.map((date) => report.byDayByModel.get(date)?.get(key)?.totalTokens ?? 0),
     color: index,
   }));
-  const start = trimLeadingZeroDays(dates, series);
+  const minStart = Math.max(0, dates.length - 7);
+  const start = Math.min(trimLeadingZeroDays(dates, series), minStart);
   const visibleDates = dates.slice(start);
   const visibleSeries = series.map((item) => ({ ...item, values: item.values.slice(start) }));
   if (top.length > 0 && visibleSeries.some((item) => item.values.some((value) => value > 0))) {

@@ -445,7 +445,7 @@ describe("daily chart", () => {
     expect(lastLabel).toBeGreaterThan(firstLabel + "Aug 12".length);
     expect(xAxisDateLine(["2026-08-12", "2026-08-18"], 8)).toContain("Aug 18");
     expect(widenSeries([10, 20], 3)).toEqual([10, 10, 10, 20, 20, 20]);
-    expect(chartColumnsPerDay(7, 200)).toBe(6);
+    expect(chartColumnsPerDay(7, 200)).toBe(24);
     expect(chartColumnsPerDay(80, 40)).toBe(1);
     expect(trimLeadingZeroDays(["a", "b", "c"], [{ values: [0, 0, 5] }])).toBe(2);
     expect(trimLeadingZeroDays(["a"], [{ values: [0] }])).toBe(0);
@@ -477,21 +477,24 @@ describe("usage view rows", () => {
     expect(rows.some((r) => r.kind === "heatmap")).toBe(false);
   });
 
-  test("buildViewRows uses heatmapByDay when provided", () => {
+  test("buildViewRows uses heatmapByDay when provided and expands to 52 weeks", () => {
     const emptyReport = mergeReports([analyzeFile("s1.jsonl", [HEADER])]);
     const fullByDay = new Map([
       ["2026-08-10", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 5000, cost: 0 }],
     ]);
     const rows = buildViewRows(emptyReport, [], { period: "7d", nowMs: now, heatmapByDay: fullByDay });
-    expect(rows.some((r) => r.kind === "heatmap")).toBe(true);
+    const heatmap = rows.find((r) => r.kind === "heatmap");
+    expect(heatmap?.kind).toBe("heatmap");
+    if (heatmap?.kind === "heatmap") expect(heatmap.weeks).toHaveLength(52);
   });
 
-  test("model pane tracks per-day series and in/out cards", () => {
+  test("model pane tracks per-day series, retains 7d baseline, and builds in/out cards", () => {
     const report = mergeReports([analyzeFile("s1.jsonl", [HEADER, ASSISTANT_WITH_SUBAGENT, SUBAGENT_RESULT_OK, ASSISTANT_PLAIN])]);
     const rows = buildModelViewRows(report, { period: "7d", nowMs: now });
     expect(rows.some((r) => r.kind === "stepchart")).toBe(true);
     const chart = rows.find((r) => r.kind === "stepchart");
     if (chart?.kind === "stepchart") {
+      expect(chart.dates).toHaveLength(7);
       expect(chart.series.map((item) => item.color)).toEqual(chart.series.map((_, index) => index));
     }
     const card = rows.find((r) => r.kind === "modelcard");
