@@ -908,7 +908,7 @@ export function widenSeries(values: readonly number[], columnsPerDay: number): n
 /** Never stretch a day across the whole terminal — empty days become a sea of spaces. */
 export function chartColumnsPerDay(dayCount: number, chartWidth: number): number {
   if (dayCount <= 0 || chartWidth <= 0) return 1;
-  return Math.min(2, Math.max(1, Math.floor(chartWidth / dayCount)));
+  return Math.min(6, Math.max(1, Math.floor(chartWidth / dayCount)));
 }
 
 /** Drop leading all-zero days so a single spike is not glued to the right edge. */
@@ -1006,7 +1006,12 @@ export function renderStepChart(values: readonly number[], height = 8, maxValue?
     const h = hs[i]!;
     if (h > 0) putGlyph(grid, topRow(h), i, "─");
   }
-  if ((hs[0] ?? 0) > 0) putGlyph(grid, topRow(hs[0]!), 0, "┌");
+  if ((hs[0] ?? 0) > 0) {
+    putGlyph(grid, topRow(hs[0]!), 0, "┌");
+    if (hs.length === 1 || hs[1] === hs[0]) {
+      for (let y = hs[0]! - 1; y >= 1; y--) putGlyph(grid, topRow(y), 0, "│");
+    }
+  }
 
   for (let i = 0; i < hs.length - 1; i++) {
     const h = hs[i]!;
@@ -1114,12 +1119,12 @@ export function xAxisDateLine(dates: readonly string[], width: number): string {
 export function buildViewRows(
   report: MergedUsage,
   _limits: UsageLimitRow[],
-  options?: { period?: Period; nowMs?: number },
+  options?: { period?: Period; nowMs?: number; heatmapByDay?: ReadonlyMap<string, UsageTotals> },
 ): UsageRow[] {
   const rows: UsageRow[] = [];
   const nowMs = options?.nowMs ?? Date.now();
   const period = options?.period ?? "7d";
-  const weeks = activityHeatmap(report.byDay, heatmapWeekCount(period), nowMs);
+  const weeks = activityHeatmap(options?.heatmapByDay ?? report.byDay, heatmapWeekCount(period), nowMs);
   if (weeks.some((week) => week.levels.some((level) => level > 0))) {
     rows.push({ kind: "heatmap", title: "", weeks });
   }

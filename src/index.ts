@@ -136,22 +136,23 @@ export default function usageExtension(pi: ExtensionAPI): void {
       let currentFiles = files;
       let currentSkipped = skipped;
       let fullSummaries = analyzeAll(currentFiles);
-      let limits = limitRows(mergeReports(fullSummaries, currentSkipped), readLimitsConfig(), Date.now());
+      let fullMerged = mergeReports(fullSummaries, currentSkipped);
+      let limits = limitRows(fullMerged, readLimitsConfig(), Date.now());
       let period: Period = "7d";
       let sessionsTabRows: UsageRow[] = [];
       let sessionsTotal = 0;
       const rebuildSessionsTab = (): void => {
-        const merged = mergeReports(fullSummaries, currentSkipped);
-        sessionsTotal = merged.sessions.length;
-        sessionsTabRows = buildSessionsTab(merged);
+        sessionsTotal = fullMerged.sessions.length;
+        sessionsTabRows = buildSessionsTab(fullMerged);
       };
       rebuildSessionsTab();
 
       const mkData = (): ViewData => {
-        const since = periodSince(period, Date.now());
+        const nowMs = Date.now();
+        const since = periodSince(period, nowMs);
         const report =
           since === undefined
-            ? mergeReports(fullSummaries, currentSkipped)
+            ? fullMerged
             : mergeReports(analyzeAll(currentFiles, since), currentSkipped);
         return {
           cwd: ctx.cwd,
@@ -160,8 +161,8 @@ export default function usageExtension(pi: ExtensionAPI): void {
           skipped: report.skipped,
           totals: report.totals,
           limits,
-          rows: buildViewRows(report, limits, { period, nowMs: Date.now() }),
-          modelRows: buildModelViewRows(report, { period, nowMs: Date.now() }),
+          rows: buildViewRows(report, limits, { period, nowMs, heatmapByDay: fullMerged.byDay }),
+          modelRows: buildModelViewRows(report, { period, nowMs }),
         };
       };
 
@@ -170,7 +171,8 @@ export default function usageExtension(pi: ExtensionAPI): void {
         currentFiles = fresh.files;
         currentSkipped = fresh.skipped;
         fullSummaries = analyzeAll(currentFiles);
-        limits = limitRows(mergeReports(fullSummaries, currentSkipped), readLimitsConfig(), Date.now());
+        fullMerged = mergeReports(fullSummaries, currentSkipped);
+        limits = limitRows(fullMerged, readLimitsConfig(), Date.now());
         rebuildSessionsTab();
       };
 

@@ -400,6 +400,7 @@ describe("daily chart", () => {
   test("keeps step transitions connected at the vertical column", () => {
     expect(renderStepChart([100, 40], 4)).toEqual(["┐ ", "│ ", "└─", "  "]);
     expect(renderStepChart([40, 100], 4)).toEqual(["┌─", "│ ", "┘ ", "  "]);
+    expect(renderStepChart([100, 100, 0, 0], 4)).toEqual(["┌┐  ", "││  ", "││  ", "││  "]);
   });
 
   test("merges box-drawing connections when model series overlap", () => {
@@ -444,7 +445,7 @@ describe("daily chart", () => {
     expect(lastLabel).toBeGreaterThan(firstLabel + "Aug 12".length);
     expect(xAxisDateLine(["2026-08-12", "2026-08-18"], 8)).toContain("Aug 18");
     expect(widenSeries([10, 20], 3)).toEqual([10, 10, 10, 20, 20, 20]);
-    expect(chartColumnsPerDay(7, 200)).toBe(2);
+    expect(chartColumnsPerDay(7, 200)).toBe(6);
     expect(chartColumnsPerDay(80, 40)).toBe(1);
     expect(trimLeadingZeroDays(["a", "b", "c"], [{ values: [0, 0, 5] }])).toBe(2);
     expect(trimLeadingZeroDays(["a"], [{ values: [0] }])).toBe(0);
@@ -474,6 +475,15 @@ describe("usage view rows", () => {
     const report = mergeReports([analyzeFile("s1.jsonl", [HEADER])]);
     const rows = buildViewRows(report, [], { period: "7d", nowMs: now });
     expect(rows.some((r) => r.kind === "heatmap")).toBe(false);
+  });
+
+  test("buildViewRows uses heatmapByDay when provided", () => {
+    const emptyReport = mergeReports([analyzeFile("s1.jsonl", [HEADER])]);
+    const fullByDay = new Map([
+      ["2026-08-10", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 5000, cost: 0 }],
+    ]);
+    const rows = buildViewRows(emptyReport, [], { period: "7d", nowMs: now, heatmapByDay: fullByDay });
+    expect(rows.some((r) => r.kind === "heatmap")).toBe(true);
   });
 
   test("model pane tracks per-day series and in/out cards", () => {
