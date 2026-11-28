@@ -1,16 +1,16 @@
 import type { Component, TUI } from "@earendil-works/pi-tui";
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import {
   buildQuotaRows,
+  chartColumnsPerDay,
   drillRows,
   formatTokens,
-  renderHeatmapLines,
   meterSegments,
+  renderHeatmapLines,
   renderOutlineChart,
   seriesColorAt,
   TAB_LABELS,
-  chartColumnsPerDay,
   widenSeries,
   xAxisDateLine,
   yAxisLabels,
@@ -22,10 +22,11 @@ import {
   type UsageRow,
   type ViewData,
 } from "./analyze.ts";
+import { getUsageRowLayout } from "./layout.ts";
 
 /**
  * Interactive `/usage` screen, modeled on Claude Code's Usage settings view.
- * Replaces the chat area (via `ctx.ui.custom`) until Esc/q closes it.
+ * Replaces the chat area (via `ctx.ui.custom`) until Esc/q/Ctrl+C closes it.
  *
  * Tabs: Usage (Claude Code /stats Overview heatmap + Models outline chart),
  * Quota (provider cards), Sessions (session cards). On Usage, `m` toggles
@@ -36,15 +37,23 @@ import {
  * Rendering is layout only.
  */
 
+const SESSION_FILENAME_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-\d{2}(?:-\d+Z)?_([0-9a-f]{8})(?:-[0-9a-f-]+)?\.jsonl$/i;
+
+export function formatItemLabel(label: string): string {
+  const match = label.match(SESSION_FILENAME_RE);
+  if (!match) return label;
+  return `${match[1]} ${match[2]}:${match[3]} · ${match[4]}`;
+}
+
 export class UsageView implements Component {
   private data: ViewData;
-  private selected = 0; // index into data.rows (walked over item rows only)
-  private detail: { rows: UsageRow[] } | null = null;
-  private detailSelected = 0;
+  private selected = 0; // index into currentRows() (walked over item rows only)
+  private detailStack: { rows: UsageRow[]; selected: number }[] = [];
   private reloading = false;
   private gen = 0; // guards against stale async period/reload results
   private version = 0;
   private cachedWidth = -1;
+  private cachedRows = -1;
   private cachedVersion = -1;
   private cachedLines: string[] = [];
   private tab: TabId = "usage";
@@ -70,38 +79,47 @@ export class UsageView implements Component {
     this.snapSelected();
   }
 
-  /** Point the selection at the first selectable item row of the current tab
+  private activeDetail(): { rows: UsageRow[]; selected: number } | undefined {
+    return this.detailStack.at(-1);
+  }
+
+  /** Point the selection at the first selectable item row of the current view
    * (limits/section/info/quota rows are not selectable). */
   private snapSelected(): void {
-    const rows = this.detail ? this.detail.rows : this.currentRows();
+    const detail = this.activeDetail();
+    const rows = detail ? detail.rows : this.currentRows();
     const idx = rows.findIndex((row) => row.kind === "item");
-    if (this.detail) this.detailSelected = idx === -1 ? 0 : idx;
+    if (detail) detail.selected = idx === -1 ? 0 : idx;
     else this.selected = idx === -1 ? 0 : idx;
   }
 
   handleInput(data: string): boolean {
-    if (matchesKey(data, "escape") || data === "q" || data === "Q") {
+    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q" || data === "Q") {
       this.deps.done();
       return true;
     }
     if (this.reloading) return true; // drop everything else while refreshing
 
-    const rows = this.detail ? this.detail.rows : this.currentRows();
-    const selected = this.detail ? this.detailSelected : this.selected;
+    const detail = this.activeDetail();
+    const rows = detail ? detail.rows : this.currentRows();
+    const selected = detail ? detail.selected : this.selected;
 
     if (matchesKey(data, "up") || data === "k" || data === "K") this.move(rows, -1);
     else if (matchesKey(data, "down") || data === "j" || data === "J") this.move(rows, +1);
-    else if (matchesKey(data, "left")) this.switchTab(-1);
+    else if (matchesKey(data, "left") || matchesKey(data, "shift+tab")) this.switchTab(-1);
     else if (matchesKey(data, "right") || matchesKey(data, "tab")) this.switchTab(+1);
     else if (matchesKey(data, "return") || matchesKey(data, "enter") || data === " ") {
       const row = rows[selected];
       if (row?.kind === "item") this.openDrill(row);
     } else if (matchesKey(data, "backspace")) {
-      if (this.detail) {
-        this.detail = null;
+      if (this.detailStack.length > 0) {
+        this.detailStack.pop();
         this.bump();
       }
-    } else if (!this.detail && this.tab === "usage") {
+    } else if (matchesKey(data, "ctrl+r")) {
+      if (this.tab === "quota") this.loadQuota();
+      else this.reload();
+    } else if (!detail && this.tab === "usage") {
       if (data === "m" || data === "M") {
         this.usagePane = this.usagePane === "overview" ? "models" : "overview";
         this.bump();
@@ -114,7 +132,7 @@ export class UsageView implements Component {
         const idx = order.indexOf(this.data.period === "1d" ? "7d" : this.data.period);
         void this.swapPeriod(order[(idx + 1) % order.length]!);
       }
-    } else if (!this.detail && (data === "r" || data === "R")) {
+    } else if (!detail && (data === "r" || data === "R")) {
       if (this.tab === "quota") this.loadQuota();
       else this.reload();
     }
@@ -134,7 +152,7 @@ export class UsageView implements Component {
     const next = order[(idx + delta + order.length) % order.length]!;
     if (next === this.tab) return;
     this.tab = next;
-    this.detail = null;
+    this.detailStack = [];
     this.snapSelected();
     if (next === "quota" && this.quotaData === null) this.loadQuota();
     this.bump();
@@ -160,13 +178,14 @@ export class UsageView implements Component {
   }
 
   private move(rows: readonly UsageRow[], delta: number): void {
-    const selected = this.detail ? this.detailSelected : this.selected;
+    const detail = this.activeDetail();
+    const selected = detail ? detail.selected : this.selected;
     if (rows.length === 0) return;
     let idx = selected;
     for (let steps = 0; steps < rows.length; steps++) {
       idx = (idx + delta + rows.length) % rows.length;
       if (rows[idx]!.kind === "item") {
-        if (this.detail) this.detailSelected = idx;
+        if (detail) detail.selected = idx;
         else this.selected = idx;
         this.bump();
         return;
@@ -175,8 +194,9 @@ export class UsageView implements Component {
   }
 
   private openDrill(row: Extract<UsageRow, { kind: "item" }>): void {
-    this.detail = { rows: drillRows(this.deps.getFiles(), row.drill as DrillKind, row.key) };
-    this.snapSelected();
+    const rows = drillRows(this.deps.getFiles(), row.drill as DrillKind, row.key);
+    const firstItem = rows.findIndex((entry) => entry.kind === "item");
+    this.detailStack.push({ rows, selected: firstItem === -1 ? 0 : firstItem });
     this.bump();
   }
 
@@ -190,7 +210,7 @@ export class UsageView implements Component {
       .then((data) => {
         if (gen !== this.gen) return;
         this.data = data;
-        this.detail = null;
+        this.detailStack = [];
         this.snapSelected();
       })
       .catch(() => undefined)
@@ -228,41 +248,57 @@ export class UsageView implements Component {
 
   invalidate(): void {
     this.cachedWidth = -1;
+    this.cachedRows = -1;
   }
 
   render(width: number): string[] {
-    if (width === this.cachedWidth && this.version === this.cachedVersion) return this.cachedLines;
-    const lines = this.renderLines(width);
+    const termRows = this.tui.terminal?.rows ?? 24;
+    if (width === this.cachedWidth && termRows === this.cachedRows && this.version === this.cachedVersion) {
+      return this.cachedLines;
+    }
+    const lines = this.renderLines(width, termRows);
     this.cachedWidth = width;
+    this.cachedRows = termRows;
     this.cachedVersion = this.version;
     this.cachedLines = lines;
     return lines;
   }
 
-  private renderLines(width: number): string[] {
+  private renderLines(width: number, termRows: number): string[] {
+    const safeWidth = Math.max(1, Math.floor(width));
+    const padX = safeWidth >= 10 ? 1 : 0;
+    const pad = " ".repeat(padX);
+    const innerWidth = Math.max(1, safeWidth - padX * 2);
+
     const theme = this.theme;
-    const fg = (color: "accent" | "dim", text: string) => theme.fg(color, text);
+    const fg = (color: ThemeColor, text: string) => theme.fg(color, text);
     const bold = (text: string) => theme.bold(text);
+    const muted = (text: string) => fg("muted", text);
     const dim = (text: string) => fg("dim", text);
     const accent = (text: string) => fg("accent", text);
+    const border = fg("borderMuted", "─".repeat(safeWidth));
 
-    const lines: string[] = [];
-    lines.push(this.renderTabs(bold, dim, accent));
-
+    const detail = this.activeDetail();
+    const headerLines: string[] = [this.renderTabs(bold, muted, dim, accent)];
     if (this.tab === "usage") {
-      const overview = this.usagePane === "overview" ? bold(accent("Overview")) : dim("Overview");
-      const models = this.usagePane === "models" ? bold(accent("Models")) : dim("Models");
-      lines.push(`${overview}  ${models}`);
+      const overview = this.usagePane === "overview" ? bold(accent("Overview")) : muted("Overview");
+      const models = this.usagePane === "models" ? bold(accent("Models")) : muted("Models");
+      headerLines.push(`${overview}  ${models}`);
     } else if (this.tab === "quota") {
-      lines.push(bold("Quota"));
+      headerLines.push(bold("Quota"));
     } else {
-      lines.push(bold("Sessions"));
+      headerLines.push(bold("Sessions"));
     }
 
-    const rows = this.detail ? this.detail.rows : this.currentRows();
+    const rows = detail ? detail.rows : this.currentRows();
+    const activeSelected = detail ? detail.selected : this.selected;
+
+    type RenderedEntry = { rowIndex: number; kind: UsageRow["kind"]; lines: string[] };
+    const entries: RenderedEntry[] = [];
     let prev: UsageRow | undefined;
     let skipNext = false;
     let periodPillsShown = false;
+
     for (let i = 0; i < rows.length; i++) {
       if (skipNext) {
         skipNext = false;
@@ -270,164 +306,258 @@ export class UsageView implements Component {
         continue;
       }
       const row = rows[i]!;
+      const block: string[] = [];
       if (row.kind === "section") {
-        if (prev && prev.kind !== "section") lines.push("");
-        lines.push(bold(row.label));
+        if (prev && prev.kind !== "section") block.push("");
+        block.push(bold(row.label));
       } else if (row.kind === "limit") {
-        lines.push(...this.renderLimit(row, width, bold, dim, accent));
+        block.push(...this.renderLimit(row, innerWidth, bold, muted, dim));
       } else if (row.kind === "quota") {
-        lines.push(...this.renderQuota(row, width, bold, dim, accent));
+        block.push(...this.renderQuota(row, innerWidth, bold, muted, dim));
       } else if (row.kind === "heatmap") {
-        if (prev) lines.push("");
-        lines.push(...this.renderHeatmap(row, width, bold, dim, accent));
+        if (prev) block.push("");
+        block.push(...this.renderHeatmap(row, innerWidth, bold, muted, dim, accent));
       } else if (row.kind === "stats") {
-        if (prev) lines.push("");
-        lines.push(...this.renderStats(row, width, bold, dim, accent));
+        if (prev) block.push("");
+        block.push(...this.renderStats(row, innerWidth, muted, accent));
       } else if (row.kind === "stepchart") {
-        if (prev) lines.push("");
-        lines.push(...this.renderStepChart(row, width, bold, dim, accent));
-        if (!this.detail && this.tab === "usage" && this.usagePane === "models") {
-          lines.push("");
-          lines.push(this.renderPeriodPills(bold, dim, accent));
+        if (prev) block.push("");
+        block.push(...this.renderStepChart(row, innerWidth, bold, muted, dim));
+        if (!detail && this.tab === "usage" && this.usagePane === "models") {
+          block.push("");
+          block.push(...this.renderPeriodPills(innerWidth, bold, muted, dim, accent));
           periodPillsShown = true;
         }
       } else if (row.kind === "modelcard") {
         const next = rows[i + 1];
-        if (next?.kind === "modelcard" && width >= 64) {
-          lines.push(...this.renderModelCardPair(row, next, width, bold, dim, accent));
+        if (next?.kind === "modelcard" && innerWidth >= 68) {
+          block.push(...this.renderModelCardPair(row, next, innerWidth, bold, muted));
           skipNext = true;
         } else {
-          lines.push(...this.renderModelCard(row, width, bold, dim, accent));
+          block.push(...this.renderModelCard(row, innerWidth, bold, muted));
         }
       } else if (row.kind === "item") {
-        lines.push(...this.renderItem(row, i === (this.detail ? this.detailSelected : this.selected), width, bold, dim, accent));
+        block.push(...this.renderItem(row, i === activeSelected, innerWidth, bold, muted, dim, accent));
       } else if (row.kind === "info") {
-        lines.push(dim(row.text));
+        block.push(...wrapTextWithAnsi(muted(row.text), innerWidth));
       }
+      entries.push({ rowIndex: i, kind: row.kind, lines: block });
       prev = row;
     }
-    if (!this.detail && this.tab === "usage" && !periodPillsShown) {
-      lines.push("");
-      lines.push(this.renderPeriodPills(bold, dim, accent));
+
+    const trailingLines: string[] = [];
+    if (!detail && this.tab === "usage" && !periodPillsShown) {
+      trailingLines.push("");
+      trailingLines.push(...this.renderPeriodPills(innerWidth, bold, muted, dim, accent));
     }
     if (rows.length === 0 && !(this.tab === "quota" && this.quotaLoading && this.quotaData === null)) {
-      lines.push(dim("No usage data."));
+      trailingLines.push(muted("No usage data."));
     }
 
-    lines.push("");
+    const footerLines: string[] = [""];
     if (this.reloading || (this.tab === "quota" && this.quotaLoading)) {
-      lines.push(dim("Refreshing…"));
+      footerLines.push(muted("Refreshing…"));
     } else {
-      lines.push(dim(this.hintText(bold)));
+      footerLines.push(...this.renderHints(Boolean(detail), innerWidth, bold, muted, dim));
     }
-    lines.push(dim("─".repeat(Math.max(width, 1))));
 
-    // Custom components must honor the width passed by pi-tui. Keep this as a
-    // final guard because hints, labels, and provider data can be longer than
-    // the terminal even when the normal layout fits.
-    return lines.map((line) => truncateToWidth(line, Math.max(0, width), ""));
+    const itemEntries = entries.filter((entry) => entry.kind === "item");
+    const nonItemLineCount =
+      entries.reduce((sum, entry) => (entry.kind === "item" ? sum : sum + entry.lines.length), 0) +
+      trailingLines.length;
+
+    const maxTotalLines = Math.max(12, termRows - 4);
+    // Reserve 2 lines for top and bottom borders.
+    const availableForItems = maxTotalLines - 2 - headerLines.length - footerLines.length - nonItemLineCount;
+
+    let visibleItemRange: { start: number; end: number; total: number; pos: number } | undefined;
+    if (itemEntries.length > 0 && itemEntries.length * 2 > availableForItems) {
+      const maxVisibleItems = Math.max(2, Math.floor((availableForItems - 1) / 2));
+      const posRaw = itemEntries.findIndex((entry) => entry.rowIndex === activeSelected);
+      const pos = posRaw === -1 ? 0 : posRaw;
+      const start = Math.max(0, Math.min(pos - Math.floor(maxVisibleItems / 2), itemEntries.length - maxVisibleItems));
+      const end = Math.min(itemEntries.length, start + maxVisibleItems);
+      if (start > 0 || end < itemEntries.length) {
+        visibleItemRange = { start, end, total: itemEntries.length, pos };
+      }
+    }
+
+    const bodyLines: string[] = [];
+    let itemCursor = 0;
+    for (const entry of entries) {
+      if (entry.kind !== "item") {
+        bodyLines.push(...entry.lines);
+        continue;
+      }
+      const idx = itemCursor++;
+      if (!visibleItemRange || (idx >= visibleItemRange.start && idx < visibleItemRange.end)) {
+        bodyLines.push(...entry.lines);
+      }
+      if (visibleItemRange && idx === visibleItemRange.end - 1) {
+        bodyLines.push(muted(`  (${visibleItemRange.pos + 1}/${visibleItemRange.total} · ↑↓ scroll)`));
+      }
+    }
+    bodyLines.push(...trailingLines);
+
+    const contentLines = [...headerLines, ...bodyLines, ...footerLines].map((line) =>
+      truncateToWidth(`${pad}${line}`, safeWidth, "…"),
+    );
+
+    return [border, ...contentLines, border];
   }
 
   /** CC-style tab bar: `‹ Usage · Quota · Sessions ›`, active in accent. */
   private renderTabs(
     bold: (s: string) => string,
+    muted: (s: string) => string,
     dim: (s: string) => string,
     accent: (s: string) => string,
   ): string {
     const labels = (Object.keys(TAB_LABELS) as TabId[]).map((id) =>
-      id === this.tab ? bold(accent(TAB_LABELS[id])) : dim(TAB_LABELS[id]),
+      id === this.tab ? bold(accent(TAB_LABELS[id])) : muted(TAB_LABELS[id]),
     );
-    return `‹ ${labels.join(dim(" · "))} ›`;
+    return `${dim("‹")} ${labels.join(dim(" · "))} ${dim("›")}`;
   }
 
-  private hintText(bold: (s: string) => string): string {
-    if (this.detail) return `${bold("Esc")} to cancel · ${bold("Backspace")} back`;
-    if (this.tab === "usage") {
-      return `${bold("Esc")} to cancel · ${bold("r")} to cycle dates · ${bold("m")} models`;
+  private renderHints(
+    inDetail: boolean,
+    innerWidth: number,
+    bold: (s: string) => string,
+    muted: (s: string) => string,
+    dim: (s: string) => string,
+  ): string[] {
+    const sep = dim(" · ");
+    const pair = (key: string, desc: string): string => `${bold(key)} ${muted(desc)}`;
+    const parts: string[] = [pair("Esc", "to cancel")];
+    if (inDetail) {
+      parts.push(pair("Backspace", "back"));
+    } else if (this.tab === "usage") {
+      parts.push(pair("r", "to cycle dates"), pair("m", "models"));
+    } else if (this.tab === "quota") {
+      parts.push(pair("r", "to refresh"));
+    } else {
+      parts.push(pair("Enter", "details"));
     }
-    if (this.tab === "quota") {
-      return `${bold("Esc")} to cancel · ${bold("r")} to refresh`;
-    }
-    return `${bold("Esc")} to cancel · ${bold("Enter")} details`;
+    return wrapTextWithAnsi(parts.join(sep), innerWidth);
   }
 
   private renderPeriodPills(
+    innerWidth: number,
     bold: (s: string) => string,
+    muted: (s: string) => string,
     dim: (s: string) => string,
     accent: (s: string) => string,
-  ): string {
-    const period = this.data.period === "1d" ? "7d" : this.data.period;
+  ): string[] {
     const pills: { id: Period; label: string }[] = [
-      { id: "all", label: "All time" },
+      { id: "1d", label: "Today" },
       { id: "7d", label: "Last 7 days" },
       { id: "30d", label: "Last 30 days" },
+      { id: "all", label: "All time" },
     ];
-    return pills.map((pill) => (pill.id === period ? bold(accent(pill.label)) : dim(pill.label))).join(dim(" · "));
+    const line = pills
+      .map((pill) => (pill.id === this.data.period ? bold(accent(pill.label)) : muted(pill.label)))
+      .join(dim(" · "));
+    return wrapTextWithAnsi(line, innerWidth);
   }
 
   private renderHeatmap(
     row: Extract<UsageRow, { kind: "heatmap" }>,
-    width: number,
+    innerWidth: number,
     bold: (s: string) => string,
+    muted: (s: string) => string,
     dim: (s: string) => string,
     accent: (s: string) => string,
   ): string[] {
-    const maxWeeks = Math.max(8, Math.min(row.weeks.length, Math.max(8, width - 5)));
+    const maxWeeks = Math.max(1, Math.min(row.weeks.length, Math.max(1, innerWidth - 4)));
     const weeks = row.weeks.slice(row.weeks.length - maxWeeks);
     const grid = renderHeatmapLines(weeks);
+    const colorGlyph = (ch: string): string => {
+      if (ch === ".") return dim(ch);
+      if (ch === "░") return muted(ch);
+      if (ch === "▒") return this.theme.fg("warning", ch);
+      if (ch === "▓") return accent(ch);
+      if (ch === "█") return bold(accent(ch));
+      return ch;
+    };
+    const paintCells = (cells: string): string => [...cells].map(colorGlyph).join("");
+    const legendGlyphs = [".", "░", "▒", "▓", "█"].map(colorGlyph).join(" ");
     return [
-      dim(grid.header),
-      ...grid.rows.map((line) => (line.includes("█") || line.includes("▓") ? accent(line) : dim(line))),
-      dim(grid.legend),
+      muted(grid.header),
+      ...grid.rows.map((line) => `${muted(line.slice(0, 4))}${paintCells(line.slice(4))}`),
+      `${muted("Less")} ${legendGlyphs} ${muted("More")}`,
     ];
   }
 
   private renderStats(
     row: Extract<UsageRow, { kind: "stats" }>,
-    width: number,
-    bold: (s: string) => string,
-    dim: (s: string) => string,
+    innerWidth: number,
+    muted: (s: string) => string,
     accent: (s: string) => string,
   ): string[] {
-    const col = Math.max(28, Math.floor(width / 2));
+    const formatEntry = (entry: { label: string; value: string }): string =>
+      `${muted(`${entry.label}:`)} ${accent(entry.value)}`;
+
+    if (innerWidth < 60) {
+      return row.entries.map((entry) => truncateToWidth(formatEntry(entry), innerWidth, "…"));
+    }
+
+    const colWidth = Math.floor((innerWidth - 2) / 2);
+    const rightWidth = Math.max(1, innerWidth - colWidth - 2);
     const lines: string[] = [];
     for (let i = 0; i < row.entries.length; i += 2) {
       const left = row.entries[i]!;
       const right = row.entries[i + 1];
-      const leftText = `${dim(`${left.label}:`)} ${accent(left.value)}`;
       if (!right) {
-        lines.push(leftText);
+        lines.push(truncateToWidth(formatEntry(left), innerWidth, "…"));
         continue;
       }
-      const rightText = `${dim(`${right.label}:`)} ${accent(right.value)}`;
-      const pad = Math.max(1, col - visibleWidth(leftText));
-      lines.push(`${leftText}${" ".repeat(pad)}${rightText}`);
+      const leftText = truncateToWidth(formatEntry(left), colWidth, "…", true);
+      const rightText = truncateToWidth(formatEntry(right), rightWidth, "…");
+      lines.push(`${leftText}  ${rightText}`);
     }
     return lines;
   }
 
   private renderStepChart(
     row: Extract<UsageRow, { kind: "stepchart" }>,
-    width: number,
+    innerWidth: number,
     bold: (s: string) => string,
+    muted: (s: string) => string,
     dim: (s: string) => string,
-    accent: (s: string) => string,
   ): string[] {
     const height = 8;
-    const max = Math.max(1, ...row.series.flatMap((item) => item.values));
-    const axis = yAxisLabels(max, height);
-    const axisWidth = Math.max(...axis.map((label) => visibleWidth(label)), formatTokens(0).length, 3);
-    // The prefix is `axis + space + ┤ + space`; use the exact remaining
-    // columns so the chart and its axes never rely on the final truncator.
-    const chartWidth = Math.max(1, Math.floor(width) - axisWidth - 3);
-    const dateStart = Math.max(0, row.dates.length - chartWidth);
-    const dates = row.dates.slice(dateStart);
+    const roughMax = Math.max(1, ...row.series.flatMap((item) => item.values));
+    const roughAxisWidth = Math.max(
+      ...yAxisLabels(roughMax, height).map((label) => visibleWidth(label)),
+      formatTokens(0).length,
+      3,
+    );
+    const initialChartWidth = Math.max(1, Math.floor(innerWidth) - roughAxisWidth - 3);
+    const initialStart = Math.max(0, row.dates.length - initialChartWidth);
+    const sliceWindow = (start: number): { dates: string[]; rawSeries: number[][] } => {
+      const dates = row.dates.slice(start);
+      const rawSeries = row.series.map((item) => {
+        const values = item.values.slice(Math.max(0, item.values.length - dates.length));
+        const padding = Array<number>(Math.max(0, dates.length - values.length)).fill(0);
+        return [...padding, ...values];
+      });
+      return { dates, rawSeries };
+    };
+
+    let { dates, rawSeries } = sliceWindow(initialStart);
+    let max = Math.max(1, ...rawSeries.flatMap((vals) => vals));
+    let axis = yAxisLabels(max, height);
+    let axisWidth = Math.max(...axis.map((label) => visibleWidth(label)), formatTokens(0).length, 3);
+    const chartWidth = Math.max(1, Math.floor(innerWidth) - axisWidth - 3);
+    if (chartWidth > initialChartWidth) {
+      ({ dates, rawSeries } = sliceWindow(Math.max(0, row.dates.length - chartWidth)));
+      max = Math.max(1, ...rawSeries.flatMap((vals) => vals));
+      axis = yAxisLabels(max, height);
+      axisWidth = Math.max(...axis.map((label) => visibleWidth(label)), formatTokens(0).length, 3);
+    }
+
     const columnsPerDay = chartColumnsPerDay(dates.length, chartWidth);
-    const series = row.series.map((item) => {
-      const values = item.values.slice(Math.max(0, item.values.length - dates.length));
-      const padding = Array(Math.max(0, dates.length - values.length)).fill(0);
-      return widenSeries([...padding, ...values], columnsPerDay);
-    });
+    const series = rawSeries.map((vals) => widenSeries(vals, columnsPerDay));
     const chart = renderOutlineChart(series, height);
     const plotWidth = Math.max(1, visibleWidth(chart.lines[0] ?? ""));
     const colorOf = (index: number, text: string): string => this.theme.fg(seriesColorAt(index), text);
@@ -443,103 +573,146 @@ export class UsageView implements Component {
       }
       return out;
     };
+
     const lines = [bold(row.title)];
     for (let i = 0; i < chart.lines.length; i++) {
       const tick = (axis[i] ?? "").padStart(axisWidth);
-      lines.push(`${dim(tick)} ${dim("┤")} ${paint(chart.lines[i]!, chart.owner[i]!)}`);
+      lines.push(`${muted(tick)} ${dim("┤")} ${paint(chart.lines[i]!, chart.owner[i]!)}`);
     }
-    const axisLine = dim("└") + dim("─".repeat(plotWidth));
-    lines.push(`${dim(String(0).padStart(axisWidth))} ${axisLine}`);
-    lines.push(`${" ".repeat(axisWidth + 2)}${dim(xAxisDateLine(dates, plotWidth))}`);
+    const axisLine = dim("└") + dim("─".repeat(plotWidth + 1));
+    lines.push(`${muted(String(0).padStart(axisWidth))} ${axisLine}`);
+    lines.push(`${" ".repeat(axisWidth + 3)}${muted(xAxisDateLine(dates, plotWidth))}`);
     const legend = row.series
       .map((item) => colorOf(item.color, `● ${item.label}`))
       .join(dim(" · "));
-    lines.push(legend);
+    lines.push(...wrapTextWithAnsi(legend, innerWidth));
     return lines;
   }
 
   private renderModelCard(
     row: Extract<UsageRow, { kind: "modelcard" }>,
-    _width: number,
+    innerWidth: number,
     bold: (s: string) => string,
-    dim: (s: string) => string,
-    accent: (s: string) => string,
+    muted: (s: string) => string,
   ): string[] {
     const dot = this.theme.fg(seriesColorAt(row.color), "●");
-    return [`${dot} ${bold(row.label)} ${dim(`(${row.percent})`)}`, `  ${dim(row.detail)}`];
+    return [
+      truncateToWidth(`${dot} ${bold(row.label)} ${muted(`(${row.percent})`)}`, innerWidth, "…"),
+      truncateToWidth(`  ${muted(row.detail)}`, innerWidth, "…"),
+    ];
   }
 
   private renderModelCardPair(
     left: Extract<UsageRow, { kind: "modelcard" }>,
     right: Extract<UsageRow, { kind: "modelcard" }>,
-    width: number,
+    innerWidth: number,
     bold: (s: string) => string,
-    dim: (s: string) => string,
-    accent: (s: string) => string,
+    muted: (s: string) => string,
   ): string[] {
-    const col = Math.max(28, Math.floor(width / 2));
-    const leftTitle = `${this.theme.fg(seriesColorAt(left.color), "●")} ${bold(left.label)} ${dim(`(${left.percent})`)}`;
-    const rightTitle = `${this.theme.fg(seriesColorAt(right.color), "●")} ${bold(right.label)} ${dim(`(${right.percent})`)}`;
-    const leftDetail = `  ${dim(left.detail)}`;
-    const rightDetail = dim(right.detail);
-    const padTitle = Math.max(1, col - visibleWidth(leftTitle));
-    const padDetail = Math.max(1, col - visibleWidth(leftDetail));
-    return [`${leftTitle}${" ".repeat(padTitle)}${rightTitle}`, `${leftDetail}${" ".repeat(padDetail)}${rightDetail}`];
+    const colWidth = Math.floor((innerWidth - 2) / 2);
+    const rightWidth = Math.max(1, innerWidth - colWidth - 2);
+    const leftTitle = truncateToWidth(
+      `${this.theme.fg(seriesColorAt(left.color), "●")} ${bold(left.label)} ${muted(`(${left.percent})`)}`,
+      colWidth,
+      "…",
+      true,
+    );
+    const rightTitle = truncateToWidth(
+      `${this.theme.fg(seriesColorAt(right.color), "●")} ${bold(right.label)} ${muted(`(${right.percent})`)}`,
+      rightWidth,
+      "…",
+    );
+    const leftDetail = truncateToWidth(`  ${muted(left.detail)}`, colWidth, "…", true);
+    const rightDetail = truncateToWidth(`  ${muted(right.detail)}`, rightWidth, "…");
+    return [`${leftTitle}  ${rightTitle}`, `${leftDetail}  ${rightDetail}`];
   }
 
   private renderLimit(
     row: Extract<UsageRow, { kind: "limit" }>,
-    width: number,
+    innerWidth: number,
     bold: (s: string) => string,
+    muted: (s: string) => string,
     dim: (s: string) => string,
-    accent: (s: string) => string,
   ): string[] {
-    return this.renderQuotaBar(row.title, row.percent, `${row.usedText} · ${row.resetText}`, width, bold, dim, accent);
+    return this.renderQuotaBar(row.title, row.percent, `${row.usedText} · ${row.resetText}`, innerWidth, bold, muted, dim);
   }
 
   private renderQuota(
     row: Extract<UsageRow, { kind: "quota" }>,
-    width: number,
+    innerWidth: number,
     bold: (s: string) => string,
+    muted: (s: string) => string,
     dim: (s: string) => string,
-    accent: (s: string) => string,
   ): string[] {
-    const extra = row.usedText.includes("% used") && row.usedText.startsWith(`${row.percent}%`)
-      ? row.resetText
-      : `${row.usedText} · ${row.resetText}`;
-    return this.renderQuotaBar(row.title, row.percent, extra, width, bold, dim, accent);
+    const exactPrefix = `${row.percent}% used`;
+    let extra: string;
+    if (row.usedText === exactPrefix) {
+      extra = row.resetText;
+    } else if (row.usedText.startsWith(`${exactPrefix} · `)) {
+      const remainder = row.usedText.slice(exactPrefix.length + 3);
+      extra = `${remainder} · ${row.resetText}`;
+    } else {
+      extra = `${row.usedText} · ${row.resetText}`;
+    }
+    return this.renderQuotaBar(row.title, row.percent, extra, innerWidth, bold, muted, dim);
   }
 
   private renderQuotaBar(
     title: string,
     percent: number,
     detail: string,
-    width: number,
+    innerWidth: number,
     bold: (s: string) => string,
+    muted: (s: string) => string,
     dim: (s: string) => string,
-    accent: (s: string) => string,
   ): string[] {
-    const meterWidth = Math.min(36, Math.max(12, width - Math.max(18, visibleWidth(title) + 18)));
+    const barColor: ThemeColor = percent >= 95 ? "error" : percent >= 80 ? "warning" : "accent";
+    const pct = muted(`${percent}%`);
+    const header = truncateToWidth(`${bold(title)}  ${pct}`, innerWidth, "…");
+    const detailWidth = visibleWidth(detail);
+
+    if (innerWidth >= detailWidth + 14) {
+      const meterWidth = Math.min(36, Math.max(12, innerWidth - detailWidth - 2));
+      const { filled, empty } = meterSegments(percent / 100, meterWidth);
+      const meter = `${this.theme.fg(barColor, "█".repeat(filled))}${dim("─".repeat(empty))}`;
+      return [header, `${meter}  ${muted(detail)}`];
+    }
+
+    const meterWidth = Math.min(36, Math.max(8, innerWidth));
     const { filled, empty } = meterSegments(percent / 100, meterWidth);
-    const meter = `${accent("█".repeat(filled))}${dim("─".repeat(empty))}`;
-    const pct = dim(`${percent}%`);
-    return [
-      `${bold(title)}  ${pct}`,
-      `${meter}  ${dim(detail)}`,
-    ];
+    const meter = `${this.theme.fg(barColor, "█".repeat(filled))}${dim("─".repeat(empty))}`;
+    return [header, meter, ...wrapTextWithAnsi(muted(detail), innerWidth)];
   }
 
   private renderItem(
     row: Extract<UsageRow, { kind: "item" }>,
     selected: boolean,
-    _width: number,
+    innerWidth: number,
     bold: (s: string) => string,
+    muted: (s: string) => string,
     dim: (s: string) => string,
     accent: (s: string) => string,
   ): string[] {
     const mark = selected ? accent("› ") : "  ";
-    const title = selected ? bold(row.label) : row.label;
-    return [`${mark}${title}`, `  ${dim(row.detail)}`];
-  }
+    const displayLabel = formatItemLabel(row.label);
+    const layout = getUsageRowLayout(innerWidth, 2);
 
+    if (layout.mode !== "stacked") {
+      const barWidth = Math.min(24, Math.max(4, layout.barWidth));
+      const labelWidth = Math.min(28, Math.max(layout.labelWidth, innerWidth - 2 - barWidth - layout.labelGap));
+      const labelText = truncateToWidth(displayLabel, labelWidth, "…", true);
+      const styledLabel = selected ? bold(labelText) : labelText;
+      const { filled, empty } = meterSegments(row.ratio, barWidth);
+      const bar = `${accent("█".repeat(filled))}${dim("─".repeat(empty))}`;
+      const line1 = `${mark}${styledLabel}${" ".repeat(layout.labelGap)}${bar}`;
+      const line2 = truncateToWidth(`  ${muted(row.detail)}`, innerWidth, "…");
+      return [line1, line2];
+    }
+
+    const title = selected ? bold(displayLabel) : displayLabel;
+    return [
+      truncateToWidth(`${mark}${title}`, innerWidth, "…"),
+      truncateToWidth(`  ${muted(row.detail)}`, innerWidth, "…"),
+    ];
+  }
 }
