@@ -42,13 +42,14 @@ const SESSION_FILENAME_RE = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-\d{2}(?:-\d+Z)
 export function formatItemLabel(label: string): string {
   const match = label.match(SESSION_FILENAME_RE);
   if (!match) return label;
-  return `${match[1]} ${match[2]}:${match[3]} · ${match[4]}`;
+  return `${match[1]!.slice(5)} ${match[2]}:${match[3]} · ${match[4]}`;
 }
 
 export class UsageView implements Component {
   private data: ViewData;
   private selected = 0; // index into currentRows() (walked over item rows only)
   private detailStack: { rows: UsageRow[]; selected: number }[] = [];
+  private bodyScroll = 0;
   private reloading = false;
   private gen = 0; // guards against stale async period/reload results
   private version = 0;
@@ -103,10 +104,21 @@ export class UsageView implements Component {
     const detail = this.activeDetail();
     const rows = detail ? detail.rows : this.currentRows();
     const selected = detail ? detail.selected : this.selected;
+    const hasItems = rows.some((row) => row.kind === "item");
 
-    if (matchesKey(data, "up") || data === "k" || data === "K") this.move(rows, -1);
-    else if (matchesKey(data, "down") || data === "j" || data === "J") this.move(rows, +1);
-    else if (matchesKey(data, "left") || matchesKey(data, "shift+tab")) this.switchTab(-1);
+    if (matchesKey(data, "up") || data === "k" || data === "K") {
+      if (hasItems) this.move(rows, -1);
+      else if (this.bodyScroll > 0) {
+        this.bodyScroll -= 1;
+        this.bump();
+      }
+    } else if (matchesKey(data, "down") || data === "j" || data === "J") {
+      if (hasItems) this.move(rows, +1);
+      else {
+        this.bodyScroll += 1;
+        this.bump();
+      }
+    } else if (matchesKey(data, "left") || matchesKey(data, "shift+tab")) this.switchTab(-1);
     else if (matchesKey(data, "right") || matchesKey(data, "tab")) this.switchTab(+1);
     else if (matchesKey(data, "return") || matchesKey(data, "enter") || data === " ") {
       const row = rows[selected];
@@ -114,6 +126,7 @@ export class UsageView implements Component {
     } else if (matchesKey(data, "backspace")) {
       if (this.detailStack.length > 0) {
         this.detailStack.pop();
+        this.bodyScroll = 0;
         this.bump();
       }
     } else if (matchesKey(data, "ctrl+r")) {
@@ -122,6 +135,7 @@ export class UsageView implements Component {
     } else if (!detail && this.tab === "usage") {
       if (data === "m" || data === "M") {
         this.usagePane = this.usagePane === "overview" ? "models" : "overview";
+        this.bodyScroll = 0;
         this.bump();
       } else if (data === "1") void this.swapPeriod("1d");
       else if (data === "7") void this.swapPeriod("7d");
@@ -153,6 +167,7 @@ export class UsageView implements Component {
     if (next === this.tab) return;
     this.tab = next;
     this.detailStack = [];
+    this.bodyScroll = 0;
     this.snapSelected();
     if (next === "quota" && this.quotaData === null) this.loadQuota();
     this.bump();
@@ -197,6 +212,7 @@ export class UsageView implements Component {
     const rows = drillRows(this.deps.getFiles(), row.drill as DrillKind, row.key);
     const firstItem = rows.findIndex((entry) => entry.kind === "item");
     this.detailStack.push({ rows, selected: firstItem === -1 ? 0 : firstItem });
+    this.bodyScroll = 0;
     this.bump();
   }
 
@@ -211,6 +227,7 @@ export class UsageView implements Component {
         if (gen !== this.gen) return;
         this.data = data;
         this.detailStack = [];
+        this.bodyScroll = 0;
         this.snapSelected();
       })
       .catch(() => undefined)
@@ -322,7 +339,7 @@ export class UsageView implements Component {
         block.push(...this.renderStats(row, innerWidth, muted, accent));
       } else if (row.kind === "stepchart") {
         if (prev) block.push("");
-        block.push(...this.renderStepChart(row, innerWidth, bold, muted, dim));
+        block.push(...this.renderStepChart(row, innerWidth, termRows, bold, muted, dim));
         if (!detail && this.tab === "usage" && this.usagePane === "models") {
           block.push("");
           block.push(...this.renderPeriodPills(innerWidth, bold, muted, dim, accent));
@@ -354,7 +371,7 @@ export class UsageView implements Component {
       trailingLines.push(muted("No usage data."));
     }
 
-    const footerLines: string[] = [""];
+    const footerLines: string[] = termRows <= 26 ? [] : [""];
     if (this.reloading || (this.tab === "quota" && this.quotaLoading)) {
       footerLines.push(muted("Refreshing…"));
     } else {
@@ -366,23 +383,27 @@ export class UsageView implements Component {
       entries.reduce((sum, entry) => (entry.kind === "item" ? sum : sum + entry.lines.length), 0) +
       trailingLines.length;
 
-    const maxTotalLines = Math.max(12, termRows - 4);
+    const maxTotalLines = Math.max(10, termRows - 2);
     // Reserve 2 lines for top and bottom borders.
-    const availableForItems = maxTotalLines - 2 - headerLines.length - footerLines.length - nonItemLineCount;
+    const availableBodyLines = Math.max(3, maxTotalLines - 2 - headerLines.length - footerLines.length);
 
     let visibleItemRange: { start: number; end: number; total: number; pos: number } | undefined;
-    if (itemEntries.length > 0 && itemEntries.length * 2 > availableForItems) {
-      const maxVisibleItems = Math.max(2, Math.floor((availableForItems - 1) / 2));
-      const posRaw = itemEntries.findIndex((entry) => entry.rowIndex === activeSelected);
-      const pos = posRaw === -1 ? 0 : posRaw;
-      const start = Math.max(0, Math.min(pos - Math.floor(maxVisibleItems / 2), itemEntries.length - maxVisibleItems));
-      const end = Math.min(itemEntries.length, start + maxVisibleItems);
-      if (start > 0 || end < itemEntries.length) {
-        visibleItemRange = { start, end, total: itemEntries.length, pos };
+    if (itemEntries.length > 0) {
+      const availableForItems = availableBodyLines - nonItemLineCount;
+      const itemHeight = Math.max(1, itemEntries[0]!.lines.length);
+      if (itemEntries.length * itemHeight > availableForItems) {
+        const maxVisibleItems = Math.max(2, Math.floor((availableForItems - 1) / itemHeight));
+        const posRaw = itemEntries.findIndex((entry) => entry.rowIndex === activeSelected);
+        const pos = posRaw === -1 ? 0 : posRaw;
+        const start = Math.max(0, Math.min(pos - Math.floor(maxVisibleItems / 2), itemEntries.length - maxVisibleItems));
+        const end = Math.min(itemEntries.length, start + maxVisibleItems);
+        if (start > 0 || end < itemEntries.length) {
+          visibleItemRange = { start, end, total: itemEntries.length, pos };
+        }
       }
     }
 
-    const bodyLines: string[] = [];
+    let bodyLines: string[] = [];
     let itemCursor = 0;
     for (const entry of entries) {
       if (entry.kind !== "item") {
@@ -398,6 +419,18 @@ export class UsageView implements Component {
       }
     }
     bodyLines.push(...trailingLines);
+
+    if (bodyLines.length > availableBodyLines) {
+      const windowHeight = Math.max(1, availableBodyLines - 1);
+      const maxScroll = Math.max(0, bodyLines.length - windowHeight);
+      this.bodyScroll = Math.max(0, Math.min(this.bodyScroll, maxScroll));
+      bodyLines = [
+        ...bodyLines.slice(this.bodyScroll, this.bodyScroll + windowHeight),
+        muted(`  (↑↓ scroll · ${this.bodyScroll + 1}-${this.bodyScroll + windowHeight}/${bodyLines.length})`),
+      ];
+    } else {
+      this.bodyScroll = 0;
+    }
 
     const contentLines = [...headerLines, ...bodyLines, ...footerLines].map((line) =>
       truncateToWidth(`${pad}${line}`, safeWidth, "…"),
@@ -468,7 +501,9 @@ export class UsageView implements Component {
     dim: (s: string) => string,
     accent: (s: string) => string,
   ): string[] {
-    const maxWeeks = Math.max(1, Math.min(row.weeks.length, Math.max(1, innerWidth - 4)));
+    const spaced = innerWidth >= 4 + 12 * 2;
+    const cellWidth = spaced ? 2 : 1;
+    const maxWeeks = Math.max(1, Math.min(row.weeks.length, Math.floor(Math.max(1, innerWidth - 4) / cellWidth)));
     const weeks = row.weeks.slice(row.weeks.length - maxWeeks);
     const grid = renderHeatmapLines(weeks);
     const colorGlyph = (ch: string): string => {
@@ -479,10 +514,16 @@ export class UsageView implements Component {
       if (ch === "█") return bold(accent(ch));
       return ch;
     };
-    const paintCells = (cells: string): string => [...cells].map(colorGlyph).join("");
+    const headerCells = spaced
+      ? [...grid.header.slice(4)].map((ch) => `${ch} `).join("").trimEnd()
+      : grid.header.slice(4);
+    const paintCells = (cells: string): string => {
+      const glyphs = [...cells].map(colorGlyph);
+      return spaced ? glyphs.join(" ") : glyphs.join("");
+    };
     const legendGlyphs = [".", "░", "▒", "▓", "█"].map(colorGlyph).join(" ");
     return [
-      muted(grid.header),
+      muted(`${grid.header.slice(0, 4)}${headerCells}`),
       ...grid.rows.map((line) => `${muted(line.slice(0, 4))}${paintCells(line.slice(4))}`),
       `${muted("Less")} ${legendGlyphs} ${muted("More")}`,
     ];
@@ -501,7 +542,7 @@ export class UsageView implements Component {
       return row.entries.map((entry) => truncateToWidth(formatEntry(entry), innerWidth, "…"));
     }
 
-    const colWidth = Math.floor((innerWidth - 2) / 2);
+    const colWidth = Math.min(44, Math.floor((innerWidth - 2) / 2));
     const rightWidth = Math.max(1, innerWidth - colWidth - 2);
     const lines: string[] = [];
     for (let i = 0; i < row.entries.length; i += 2) {
@@ -521,11 +562,12 @@ export class UsageView implements Component {
   private renderStepChart(
     row: Extract<UsageRow, { kind: "stepchart" }>,
     innerWidth: number,
+    termRows: number,
     bold: (s: string) => string,
     muted: (s: string) => string,
     dim: (s: string) => string,
   ): string[] {
-    const height = 8;
+    const height = termRows <= 26 ? 5 : 8;
     const roughMax = Math.max(1, ...row.series.flatMap((item) => item.values));
     const roughAxisWidth = Math.max(
       ...yAxisLabels(roughMax, height).map((label) => visibleWidth(label)),
@@ -672,13 +714,13 @@ export class UsageView implements Component {
     const detailWidth = visibleWidth(detail);
 
     if (innerWidth >= detailWidth + 14) {
-      const meterWidth = Math.min(36, Math.max(12, innerWidth - detailWidth - 2));
+      const meterWidth = Math.min(56, Math.max(12, innerWidth - detailWidth - 2));
       const { filled, empty } = meterSegments(percent / 100, meterWidth);
       const meter = `${this.theme.fg(barColor, "█".repeat(filled))}${dim("─".repeat(empty))}`;
       return [header, `${meter}  ${muted(detail)}`];
     }
 
-    const meterWidth = Math.min(36, Math.max(8, innerWidth));
+    const meterWidth = Math.min(56, Math.max(8, innerWidth));
     const { filled, empty } = meterSegments(percent / 100, meterWidth);
     const meter = `${this.theme.fg(barColor, "█".repeat(filled))}${dim("─".repeat(empty))}`;
     return [header, meter, ...wrapTextWithAnsi(muted(detail), innerWidth)];
@@ -698,15 +740,19 @@ export class UsageView implements Component {
     const layout = getUsageRowLayout(innerWidth, 2);
 
     if (layout.mode !== "stacked") {
-      const barWidth = Math.min(24, Math.max(4, layout.barWidth));
-      const labelWidth = Math.min(28, Math.max(layout.labelWidth, innerWidth - 2 - barWidth - layout.labelGap));
-      const labelText = truncateToWidth(displayLabel, labelWidth, "…", true);
+      const labelText = truncateToWidth(displayLabel, layout.labelWidth, "…", true);
       const styledLabel = selected ? bold(labelText) : labelText;
-      const { filled, empty } = meterSegments(row.ratio, barWidth);
+      const { filled, empty } = meterSegments(row.ratio, layout.barWidth);
       const bar = `${accent("█".repeat(filled))}${dim("─".repeat(empty))}`;
-      const line1 = `${mark}${styledLabel}${" ".repeat(layout.labelGap)}${bar}`;
-      const line2 = truncateToWidth(`  ${muted(row.detail)}`, innerWidth, "…");
-      return [line1, line2];
+      const dateMatch = displayLabel !== row.label ? row.label.match(/^(\d{4}-\d{2}-\d{2})T/) : null;
+      const rawDetail =
+        dateMatch && row.detail.startsWith(`${dateMatch[1]} · `)
+          ? row.detail.slice(13)
+          : row.detail;
+      const detailClipped = truncateToWidth(rawDetail, layout.detailWidth, "…");
+      const detailPad = " ".repeat(Math.max(0, layout.detailWidth - visibleWidth(detailClipped)));
+      const detailText = `${detailPad}${muted(detailClipped)}`;
+      return [`${mark}${styledLabel}${" ".repeat(layout.labelGap)}${bar}${" ".repeat(layout.gap)}${detailText}`];
     }
 
     const title = selected ? bold(displayLabel) : displayLabel;

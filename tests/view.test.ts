@@ -340,7 +340,7 @@ describe("UsageView", () => {
     expect(narrow.join("\n")).toContain("grok-4.6-reasoning-mo…");
   });
 
-  test("colors heatmap cells individually instead of whole weekday rows", () => {
+  test("colors heatmap cells individually and spaces week columns on wide terminals", () => {
     const { view } = createView({ sessionCount: 1, termRows: 40 });
     const raw = view.render(80);
     const monRow = raw.find((line) => stripTerminalSequences(line).trimStart().startsWith("Mon "))!;
@@ -349,14 +349,28 @@ describe("UsageView", () => {
     expect(monRow).toContain("\x1b[90mMon \x1b[39m");
     expect(monRow).toContain("\x1b[2m.\x1b[39m");
     expect(monRow).toContain("\x1b[33m█\x1b[39m");
+    // 2-column spaced cells on 80-col terminal: ". . ." instead of "..."
+    expect(stripTerminalSequences(monRow)).toContain(". . .");
+
+    const wide = view.render(130).map((line) => stripTerminalSequences(line));
+    const wideMon = wide.find((line) => line.trimStart().startsWith("Mon "))!;
+    expect(wideMon.length).toBeGreaterThan(90);
+
+    const narrow = view.render(28).map((line) => stripTerminalSequences(line));
+    const narrowMon = narrow.find((line) => line.trimStart().startsWith("Mon "))!;
+    expect(narrowMon).toContain("...");
   });
 
-  test("stacks stats and model cards on narrow widths and aligns paired cards", () => {
+  test("stacks stats and model cards on narrow widths and keeps wide stats cohesive", () => {
     const { view } = createView({ sessionCount: 2, termRows: 40 });
 
     const narrowStats = view.render(50).map((line) => stripTerminalSequences(line));
     expect(narrowStats.some((line) => line.trim() === "Favorite model: gpt-6-luna-super-long…")).toBe(true);
     expect(narrowStats.some((line) => line.trim() === "Total tokens: 55k")).toBe(true);
+
+    const ultraWideStats = view.render(140).map((line) => stripTerminalSequences(line));
+    const favLine = ultraWideStats.find((line) => line.includes("Favorite model:"))!;
+    expect(favLine.indexOf("Total tokens:")).toBeLessThan(55);
 
     view.handleInput("m");
     const wideModels = view.render(80).map((line) => stripTerminalSequences(line));
@@ -402,9 +416,9 @@ describe("UsageView", () => {
     // Shift+Tab moves backwards from Usage -> Sessions
     view.handleInput("\x1b[Z");
     const sessionsTop = view.render(80).map((line) => stripTerminalSequences(line));
-    expect(sessionsTop.length).toBeLessThanOrEqual(20); // termRows - 4
+    expect(sessionsTop.length).toBeLessThanOrEqual(22); // termRows - 2
     expect(sessionsTop.some((line) => line.includes("(1/20 · ↑↓ scroll)"))).toBe(true);
-    expect(sessionsTop.some((line) => line.includes("2026-08-17 18:30 · 00000019"))).toBe(true);
+    expect(sessionsTop.some((line) => line.includes("08-17 18:30"))).toBe(true);
 
     // Move down past the initial viewport window
     for (let i = 0; i < 8; i++) view.handleInput("j");
@@ -433,9 +447,47 @@ describe("UsageView", () => {
     expect(getClosed()).toBe(1);
   });
 
+  test("enforces maxTotalLines and supports bodyScroll on Overview, Models, and Quota", async () => {
+    const { view } = createView({ sessionCount: 4, termRows: 16 });
+    const checkViewport = (lines: string[]) => {
+      expect(lines.length).toBeLessThanOrEqual(14); // termRows - 2
+      expect(stripTerminalSequences(lines[0]!)).toBe("─".repeat(80));
+      expect(stripTerminalSequences(lines.at(-1)!)).toBe("─".repeat(80));
+    };
+
+    const ov1 = view.render(80).map((l) => stripTerminalSequences(l));
+    checkViewport(ov1);
+    expect(ov1.some((l) => l.includes("↑↓ scroll"))).toBe(true);
+    view.handleInput("j");
+    view.handleInput("j");
+    const ov2 = view.render(80).map((l) => stripTerminalSequences(l));
+    checkViewport(ov2);
+    expect(ov2).not.toEqual(ov1);
+
+    view.handleInput("m");
+    const md = view.render(80).map((l) => stripTerminalSequences(l));
+    checkViewport(md);
+
+    view.handleInput("\t");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const qt = view.render(80).map((l) => stripTerminalSequences(l));
+    checkViewport(qt);
+  });
+
+  test("Sessions items use full horizontal layout on wide terminals", () => {
+    const { view } = createView({ sessionCount: 3, termRows: 40 });
+    view.handleInput("\x1b[Z");
+    const lines = view.render(120).map((l) => stripTerminalSequences(l));
+    const itemLine = lines.find((l) => l.includes("00000003"))!;
+    expect(itemLine).toBeDefined();
+    expect(itemLine).toContain("█");
+    expect(itemLine).toContain("46k · 1d 14h 59m");
+    expect(itemLine.length).toBe(119); // 1-col left pad + 118 innerWidth
+  });
+
   test("formatItemLabel prettifies Pi session filenames and leaves others intact", () => {
     expect(formatItemLabel("2026-11-24T00-14-51-123Z_01a20ae7-1234-5678-9abc-def012345678.jsonl")).toBe(
-      "2026-11-24 00:14 · 01a20ae7",
+      "11-24 00:14 · 01a20ae7",
     );
     expect(formatItemLabel("custom-session.jsonl")).toBe("custom-session.jsonl");
   });
