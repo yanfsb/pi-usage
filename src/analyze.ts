@@ -455,6 +455,7 @@ export function renderReport(report: UsageReport, options: RenderOptions = {}): 
 // ---------------------------------------------------------------------------
 
 export type Period = "1d" | "7d" | "30d" | "all";
+export type UsageScope = "all" | "project";
 
 const PERIOD_DAYS: Record<Exclude<Period, "all">, number> = { "1d": 1, "7d": 7, "30d": 30 };
 const DAY_MS = 86_400_000;
@@ -785,6 +786,7 @@ export type UsageRow =
 export interface ViewData {
   cwd: string;
   period: Period;
+  scope?: UsageScope;
   sessionsCount: number;
   skipped: number;
   totals: UsageTotals;

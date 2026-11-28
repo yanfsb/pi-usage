@@ -1,5 +1,5 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import { homedir } from "node:os";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -18,6 +18,7 @@ import {
   type Period,
   type QuotaRowData,
   type UsageRow,
+  type UsageScope,
   type ViewData,
 } from "./analyze.ts";
 import {
@@ -67,85 +68,161 @@ function readLimitsConfig(): LimitsConfig {
   }
 }
 
-interface SessionFile {
-  name: string;
-  lines: string[];
+interface SessionEntry {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  isCurrentProject: boolean;
 }
 
-function readSessionFiles(dir: string): { files: SessionFile[]; skipped: number } {
-  const files: SessionFile[] = [];
+function collectDirSessions(
+  dir: string,
+  isCurrentProject: boolean,
+  out: SessionEntry[],
+): number {
   let skipped = 0;
-  for (const name of readdirSync(dir)) {
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
     if (!name.endsWith(".jsonl")) continue;
     const file = join(dir, name);
     try {
       const stat = statSync(file);
+      if (!stat.isFile()) continue;
       if (stat.size > MAX_SESSION_BYTES) {
         skipped += 1;
         continue;
       }
-      const content = readFileSync(file, "utf8");
-      files.push({ name: file, lines: content.split("\n") });
+      out.push({ path: file, size: stat.size, mtimeMs: stat.mtimeMs, isCurrentProject });
     } catch {
       skipped += 1;
     }
   }
-  return { files, skipped };
+  return skipped;
 }
 
-const analyzeAll = (files: readonly SessionFile[], since?: number): FileSummary[] =>
-  files.map((file) => analyzeFile(file.name, file.lines, since));
+function listSessionEntries(
+  sessionsRoot: string,
+  currentProjectDir?: string,
+): { entries: SessionEntry[]; skipped: number } {
+  const entries: SessionEntry[] = [];
+  let skipped = 0;
+  if (!existsSync(sessionsRoot)) return { entries, skipped };
+
+  const projectPrefix = currentProjectDir ? `${currentProjectDir}${sep}` : undefined;
+  skipped += collectDirSessions(sessionsRoot, currentProjectDir === sessionsRoot, entries);
+
+  let children: string[];
+  try {
+    children = readdirSync(sessionsRoot);
+  } catch {
+    return { entries, skipped };
+  }
+  for (const name of children) {
+    if (name.endsWith(".jsonl")) continue;
+    const childDir = join(sessionsRoot, name);
+    try {
+      if (!statSync(childDir).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    const isCurrent = childDir === currentProjectDir || Boolean(projectPrefix && childDir.startsWith(projectPrefix));
+    skipped += collectDirSessions(childDir, isCurrent, entries);
+  }
+  return { entries, skipped };
+}
 
 export default function usageExtension(pi: ExtensionAPI): void {
   pi.registerCommand("usage", {
     description: "Show token and cost usage from local session history: /usage",
     handler: async (_args, ctx) => {
-      const root = resolveSessionsRoot(ctx);
+      const rawDir = resolveSessionsRoot(ctx);
       const encoded = encodeProjectDir(ctx.cwd);
-      const projectDir = join(root, encoded);
-      // SessionManager may report the project dir directly instead of the root.
-      const dir = existsSync(projectDir)
-        ? projectDir
-        : basename(root) === encoded
-          ? root
+      // SessionManager may report the project dir (--<cwd>--) instead of the root.
+      const sessionsRoot = basename(rawDir) === encoded ? dirname(rawDir) : rawDir;
+      const currentProjectDir = existsSync(join(sessionsRoot, encoded))
+        ? join(sessionsRoot, encoded)
+        : basename(rawDir) === encoded
+          ? rawDir
           : undefined;
 
-      if (!dir) {
-        ctx.ui.notify("No session history found for this project.", "info");
+      if (!existsSync(sessionsRoot)) {
+        ctx.ui.notify("No session history found.", "info");
         return;
       }
 
-      const { files, skipped } = readSessionFiles(dir);
-      if (files.length === 0) {
+      const summaryCache = new Map<string, { mtimeMs: number; size: number; summary: FileSummary }>();
+      const analyzeEntries = (entries: readonly SessionEntry[], since?: number): FileSummary[] => {
+        const summaries: FileSummary[] = [];
+        for (const entry of entries) {
+          if (since !== undefined) {
+            if (entry.mtimeMs < since) continue;
+            try {
+              const content = readFileSync(entry.path, "utf8");
+              summaries.push(analyzeFile(entry.path, content.split("\n"), since));
+            } catch {
+              // ignore transient read errors
+            }
+            continue;
+          }
+          const cached = summaryCache.get(entry.path);
+          if (cached && cached.mtimeMs === entry.mtimeMs && cached.size === entry.size) {
+            summaries.push(cached.summary);
+            continue;
+          }
+          try {
+            const content = readFileSync(entry.path, "utf8");
+            const summary = analyzeFile(entry.path, content.split("\n"));
+            summaryCache.set(entry.path, { mtimeMs: entry.mtimeMs, size: entry.size, summary });
+            summaries.push(summary);
+          } catch {
+            // ignore transient read errors
+          }
+        }
+        return summaries;
+      };
+
+      let { entries: allEntries, skipped: totalSkipped } = listSessionEntries(sessionsRoot, currentProjectDir);
+      if (allEntries.length === 0) {
         ctx.ui.notify(
-          skipped > 0
-            ? `No readable session history for this project (${skipped} unreadable).`
-            : "No session history found for this project.",
+          totalSkipped > 0
+            ? `No readable session history (${totalSkipped} unreadable).`
+            : "No session history found.",
           "info",
         );
         return;
       }
 
       if (ctx.mode !== "tui") {
-        const merged = mergeReports(analyzeAll(files), skipped);
-        ctx.ui.notify(renderReport({ cwd: ctx.cwd, ...merged }), "info");
+        const merged = mergeReports(analyzeEntries(allEntries), totalSkipped);
+        ctx.ui.notify(renderReport({ cwd: "All projects", ...merged }), "info");
         return;
       }
 
       // --- Interactive Claude-Code-style usage screen --------------------
-      let currentFiles = files;
-      let currentSkipped = skipped;
-      let fullSummaries = analyzeAll(currentFiles);
-      let fullMerged = mergeReports(fullSummaries, currentSkipped);
-      let limits = limitRows(fullMerged, readLimitsConfig(), Date.now());
+      let scope: UsageScope = "all";
       let period: Period = "7d";
+      const scopedEntries = (): SessionEntry[] =>
+        scope === "project" ? allEntries.filter((entry) => entry.isCurrentProject) : allEntries;
+
+      let fullSummaries = analyzeEntries(scopedEntries());
+      let fullMerged = mergeReports(fullSummaries, totalSkipped);
+      let limits = limitRows(fullMerged, readLimitsConfig(), Date.now());
       let sessionsTabRows: UsageRow[] = [];
       let sessionsTotal = 0;
-      const rebuildSessionsTab = (): void => {
+
+      const rebuildScopeState = (): void => {
+        fullSummaries = analyzeEntries(scopedEntries());
+        fullMerged = mergeReports(fullSummaries, totalSkipped);
+        limits = limitRows(fullMerged, readLimitsConfig(), Date.now());
         sessionsTotal = fullMerged.sessions.length;
         sessionsTabRows = buildSessionsTab(fullMerged);
       };
-      rebuildSessionsTab();
+      rebuildScopeState();
 
       const mkData = (): ViewData => {
         const nowMs = Date.now();
@@ -153,10 +230,11 @@ export default function usageExtension(pi: ExtensionAPI): void {
         const report =
           since === undefined
             ? fullMerged
-            : mergeReports(analyzeAll(currentFiles, since), currentSkipped);
+            : mergeReports(analyzeEntries(scopedEntries(), since), totalSkipped);
         return {
-          cwd: ctx.cwd,
+          cwd: scope === "project" ? ctx.cwd : "All projects",
           period,
+          scope,
           sessionsCount: report.sessions.length,
           skipped: report.skipped,
           totals: report.totals,
@@ -167,19 +245,16 @@ export default function usageExtension(pi: ExtensionAPI): void {
       };
 
       const refresh = (): void => {
-        const fresh = readSessionFiles(dir);
-        currentFiles = fresh.files;
-        currentSkipped = fresh.skipped;
-        fullSummaries = analyzeAll(currentFiles);
-        fullMerged = mergeReports(fullSummaries, currentSkipped);
-        limits = limitRows(fullMerged, readLimitsConfig(), Date.now());
-        rebuildSessionsTab();
+        const fresh = listSessionEntries(sessionsRoot, currentProjectDir);
+        allEntries = fresh.entries;
+        totalSkipped = fresh.skipped;
+        rebuildScopeState();
       };
 
       /** Lazy quota fetch (first Quota-tab show and on `r`): reads the Codex
-       * SSO tokens, the OpenCode Go key, and xAI OAuth/API credentials, then
-       * queries the endpoints in parallel. Keys/tokens never leave this
-       * closure as strings in logs. */
+       * SSO tokens, the OpenCode Go key, xAI OAuth/API credentials, and Numes
+       * API key, then queries endpoints in parallel. Keys/tokens never leave
+       * this closure as strings in logs. */
       const loadQuota = async (): Promise<QuotaRowData> => {
         const zenUsed = fullSummaries.some((file) =>
           [...file.byModel.keys()].some((key) => key.startsWith("opencode/")),
@@ -218,6 +293,11 @@ export default function usageExtension(pi: ExtensionAPI): void {
           },
           onPeriod: async (next: Period) => {
             period = next;
+            return mkData();
+          },
+          onScope: async (next: UsageScope) => {
+            scope = next;
+            rebuildScopeState();
             return mkData();
           },
           loadQuota,

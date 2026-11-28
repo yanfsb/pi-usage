@@ -485,6 +485,35 @@ describe("UsageView", () => {
     expect(itemLine.length).toBe(119); // 1-col left pad + 118 innerWidth
   });
 
+  test("renders scope badge and toggles between All projects and Current project with p", async () => {
+    const { files, merged, mkData, quota } = makeFixture(2);
+    const tui = { terminal: { rows: 30, columns: 80 }, requestRender: () => {} };
+    let scope: "all" | "project" = "all";
+    const view = new UsageView(tui as never, makeTheme() as never, {
+      initial: { ...mkData("7d"), scope: "all" },
+      getFiles: () => files,
+      reload: async () => ({ ...mkData("7d"), scope }),
+      onPeriod: async (p) => ({ ...mkData(p), scope }),
+      onScope: async (next) => {
+        scope = next;
+        return { ...mkData("7d"), scope };
+      },
+      loadQuota: async () => quota,
+      getSessionsTab: () => ({ rows: buildSessionsTab(merged), count: merged.sessions.length }),
+      done: () => {},
+    });
+
+    const initial = view.render(80).map((l) => stripTerminalSequences(l));
+    expect(initial.some((l) => l.includes("All projects"))).toBe(true);
+    expect(initial.some((l) => l.includes("p scope"))).toBe(true);
+
+    view.handleInput("p");
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const toggled = view.render(80).map((l) => stripTerminalSequences(l));
+    expect(scope).toBe("project");
+    expect(toggled.some((l) => l.includes("Current project"))).toBe(true);
+  });
+
   test("formatItemLabel prettifies Pi session filenames and leaves others intact", () => {
     expect(formatItemLabel("2026-11-24T00-14-51-123Z_01a20ae7-1234-5678-9abc-def012345678.jsonl")).toBe(
       "11-24 00:14 · 01a20ae7",

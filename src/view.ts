@@ -20,6 +20,7 @@ import {
   type QuotaRowData,
   type TabId,
   type UsageRow,
+  type UsageScope,
   type ViewData,
 } from "./analyze.ts";
 import { getUsageRowLayout } from "./layout.ts";
@@ -71,6 +72,7 @@ export class UsageView implements Component {
       getFiles(): FileSummary[];
       reload(): Promise<ViewData>;
       onPeriod(period: Period): Promise<ViewData>;
+      onScope?(scope: UsageScope): Promise<ViewData>;
       loadQuota(): Promise<QuotaRowData>;
       getSessionsTab(): { rows: UsageRow[]; count: number };
       done(): void;
@@ -132,6 +134,9 @@ export class UsageView implements Component {
     } else if (matchesKey(data, "ctrl+r")) {
       if (this.tab === "quota") this.loadQuota();
       else this.reload();
+    } else if (!detail && this.deps.onScope && this.tab !== "quota" && (data === "p" || data === "P")) {
+      const nextScope: UsageScope = this.data.scope === "project" ? "all" : "project";
+      void this.swapScope(nextScope);
     } else if (!detail && this.tab === "usage") {
       if (data === "m" || data === "M") {
         this.usagePane = this.usagePane === "overview" ? "models" : "overview";
@@ -239,6 +244,29 @@ export class UsageView implements Component {
       });
   }
 
+  private swapScope(scope: UsageScope): void {
+    if (!this.deps.onScope || scope === this.data.scope) return;
+    const gen = ++this.gen;
+    this.reloading = true;
+    this.bump();
+    void this.deps
+      .onScope(scope)
+      .then((data) => {
+        if (gen !== this.gen) return;
+        this.data = data;
+        this.detailStack = [];
+        this.bodyScroll = 0;
+        this.snapSelected();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (gen === this.gen) {
+          this.reloading = false;
+          this.bump();
+        }
+      });
+  }
+
   private reload(): void {
     const gen = ++this.gen;
     this.reloading = true;
@@ -297,14 +325,22 @@ export class UsageView implements Component {
 
     const detail = this.activeDetail();
     const headerLines: string[] = [this.renderTabs(bold, muted, dim, accent)];
+    let subLeft = "";
     if (this.tab === "usage") {
       const overview = this.usagePane === "overview" ? bold(accent("Overview")) : muted("Overview");
       const models = this.usagePane === "models" ? bold(accent("Models")) : muted("Models");
-      headerLines.push(`${overview}  ${models}`);
+      subLeft = `${overview}  ${models}`;
     } else if (this.tab === "quota") {
-      headerLines.push(bold("Quota"));
+      subLeft = bold("Quota");
     } else {
-      headerLines.push(bold("Sessions"));
+      subLeft = bold("Sessions");
+    }
+    if (this.data.scope && this.tab !== "quota") {
+      const scopeLabel = this.data.scope === "project" ? "Current project" : "All projects";
+      const gap = innerWidth - visibleWidth(subLeft) - scopeLabel.length;
+      headerLines.push(gap >= 2 ? `${subLeft}${" ".repeat(gap)}${muted(scopeLabel)}` : subLeft);
+    } else {
+      headerLines.push(subLeft);
     }
 
     const rows = detail ? detail.rows : this.currentRows();
@@ -466,10 +502,12 @@ export class UsageView implements Component {
       parts.push(pair("Backspace", "back"));
     } else if (this.tab === "usage") {
       parts.push(pair("r", "to cycle dates"), pair("m", "models"));
+      if (this.deps.onScope) parts.push(pair("p", "scope"));
     } else if (this.tab === "quota") {
       parts.push(pair("r", "to refresh"));
     } else {
       parts.push(pair("Enter", "details"));
+      if (this.deps.onScope) parts.push(pair("p", "scope"));
     }
     return wrapTextWithAnsi(parts.join(sep), innerWidth);
   }
