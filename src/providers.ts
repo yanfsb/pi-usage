@@ -8,14 +8,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   decodeChatgptIdToken,
-  parseAntigravityQuotaJson,
   parseCodexUsageJson,
   parseGoUsageJson,
+  parseNumesKeyJson,
   parseXaiApiKeyJson,
   parseXaiBillingJson,
-  type AntigravityQuota,
   type CodexQuota,
   type GoQuota,
+  type NumesQuota,
   type XaiQuota,
 } from "./analyze.ts";
 
@@ -419,89 +419,59 @@ export async function fetchXaiUsage(creds: XaiCreds): Promise<XaiQuota> {
   return quota;
 }
 
-export const ANTIGRAVITY_KEY_HINT =
-  "No Antigravity auth — run `/login antigravity`";
+/** Hint shown when no Numes API key is found anywhere. */
+export const NUMES_KEY_HINT =
+  "No Numes API key — checked NUMES_API_KEY, pi auth.json, models.json, settings.json";
 
-const ANTIGRAVITY_ENDPOINT = "https://daily-cloudcode-pa.googleapis.com";
-const ANTIGRAVITY_USER_AGENT = "antigravity/cli/1.5.5 (aidev_client; auth_method=consumer)";
-
-export interface AntigravityCreds {
-  accessToken: string;
-  projectId: string;
-}
-
-export interface AntigravityAuthRegistry {
-  getApiKeyForProvider(provider: string): Promise<string | undefined>;
-}
-
-/** Resolve Antigravity credentials exclusively through Pi's modelRegistry
- * auth surface (which owns auth.json and locked OAuth refresh). */
-export async function resolveAntigravityCreds(
-  registry?: AntigravityAuthRegistry,
-): Promise<AntigravityCreds | null> {
-  if (!registry || typeof registry.getApiKeyForProvider !== "function") return null;
+function readConfiguredProviderKey(filePath: string, provider: string): string | null {
   try {
-    const raw = await registry.getApiKeyForProvider("antigravity");
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    const token = typeof parsed?.token === "string" && parsed.token !== "" ? parsed.token : undefined;
-    const projectId = typeof parsed?.projectId === "string" && parsed.projectId !== "" ? parsed.projectId : undefined;
-    if (!token || !projectId) return null;
-    return { accessToken: token, projectId };
+    const raw = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const providers = (raw?.providers ?? {}) as Record<string, unknown>;
+    const entry = (providers[provider] ?? {}) as Record<string, unknown>;
+    return typeof entry.apiKey === "string" && entry.apiKey !== "" ? resolveKey(entry.apiKey) : null;
   } catch {
     return null;
   }
 }
 
-/** Fetch Google Antigravity quota pools from `/v1internal:fetchAvailableModels`
- * (and best-effort tier info from `/v1internal:loadCodeAssist`). */
-export async function fetchAntigravityUsage(
-  creds: AntigravityCreds,
-  fetchImpl: typeof fetch = fetch,
-): Promise<AntigravityQuota> {
+/** Numes API key from (in order): NUMES_API_KEY, pi auth.json (numes entry),
+ * ~/.pi/agent/models.json `providers.numes.apiKey`, or settings.json. */
+export function findNumesApiKey(): string | null {
+  const fromEnv = process.env.NUMES_API_KEY;
+  if (fromEnv) return fromEnv;
+  const fromPiAuth = piAuthKey("numes");
+  if (fromPiAuth) return fromPiAuth;
+  const fromModels = readConfiguredProviderKey(join(homedir(), ".pi", "agent", "models.json"), "numes");
+  if (fromModels) return fromModels;
+  return readConfiguredProviderKey(join(homedir(), ".pi", "agent", "settings.json"), "numes");
+}
+
+/** Live key status and spending summary from `GET https://api.numes.ai/api/v1/key`. */
+export async function fetchNumesUsage(key: string): Promise<NumesQuota> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  const headers = {
-    Authorization: `Bearer ${creds.accessToken}`,
-    "Content-Type": "application/json",
-    "User-Agent": ANTIGRAVITY_USER_AGENT,
-  };
   try {
-    const [modelsRes, assistData] = await Promise.all([
-      fetchImpl(`${ANTIGRAVITY_ENDPOINT}/v1internal:fetchAvailableModels`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ project: creds.projectId }),
-        signal: controller.signal,
-      }),
-      fetchImpl(`${ANTIGRAVITY_ENDPOINT}/v1internal:loadCodeAssist`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
-        signal: controller.signal,
-      })
-        .then(async (res) => (res.ok ? await res.json() : undefined))
-        .catch(() => undefined),
-    ]);
-    if (modelsRes.status === 401) {
-      return { source: "unavailable", error: "Antigravity token expired — run `/login antigravity` to refresh" };
-    }
-    if (modelsRes.status === 403) {
-      return { source: "unavailable", error: "Antigravity account cannot access quota (403)" };
-    }
-    if (!modelsRes.ok) {
-      return { source: "unavailable", error: `Antigravity quota endpoint returned HTTP ${modelsRes.status}` };
-    }
-    const parsed = parseAntigravityQuotaJson(await modelsRes.json(), assistData);
+    const res = await fetch("https://api.numes.ai/api/v1/key", {
+      headers: {
+        Authorization: `Bearer ${key}`,
+        Accept: "application/json",
+        "User-Agent": "pi-usage/1.0 (pi agent quota check)",
+      },
+      signal: controller.signal,
+    });
+    if (res.status === 401) return { source: "unavailable", error: "Numes API key rejected (401)" };
+    if (res.status === 403) return { source: "unavailable", error: "Numes API key has no access (403)" };
+    if (!res.ok) return { source: "unavailable", error: `Numes key endpoint returned HTTP ${res.status}` };
+    const parsed = parseNumesKeyJson(await res.json());
     if (!parsed || parsed.source !== "live") {
-      return { source: "unavailable", error: "Unexpected response from the Antigravity quota endpoint" };
+      return { source: "unavailable", error: "Unexpected response from the Numes key endpoint" };
     }
     return parsed;
   } catch (err) {
     const aborted = err instanceof Error && err.name === "AbortError";
     return {
       source: "unavailable",
-      error: aborted ? "Antigravity quota request timed out" : "Could not reach the Antigravity quota endpoint",
+      error: aborted ? "Numes key request timed out" : "Could not reach the Numes key endpoint",
     };
   } finally {
     clearTimeout(timer);

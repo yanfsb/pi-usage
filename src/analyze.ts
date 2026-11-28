@@ -1598,140 +1598,82 @@ export function parseXaiApiKeyJson(value: unknown): XaiQuota | null {
   return { source: "live", mode: "api", label: name, windows, notes };
 }
 
-export interface AntigravityWindow {
-  title: string;
-  /** 0..100 used percent. */
-  percent: number;
-  usedText: string;
-  /** Epoch ms of the next reset, when the server reports one. */
-  resetsAtMs?: number;
-}
-
-export type AntigravityQuota =
+export type NumesQuota =
   | {
       source: "live";
-      planType?: string;
-      windows: AntigravityWindow[];
+      label?: string;
+      currency: string;
+      disabled: boolean;
+      limit?: number;
+      limitRemaining?: number;
+      limitReset?: string;
+      usage: number;
+      usageDaily?: number;
+      usageWeekly?: number;
+      usageMonthly?: number;
+      expiresAt?: string;
       notes: string[];
     }
-  | { source: "unavailable"; error?: string };
+  | { source: "unavailable"; error: string };
 
-function antigravityPoolFamily(modelId: string, displayName?: string): string {
-  const lower = modelId.toLowerCase();
-  if (lower.startsWith("gemini-") && lower.includes("flash")) return "Gemini Flash pool";
-  if (lower.startsWith("gemini-") && lower.includes("pro")) return "Gemini Pro pool";
-  if (lower.startsWith("gemini-")) return "Gemini pool";
-  if (lower.startsWith("claude-")) return "Claude pool";
-  if (lower.startsWith("gpt-oss")) return "GPT-OSS pool";
-  return displayName ?? modelId;
+function formatNumesAmount(amount: number, currency: string): string {
+  if (currency === "USD") return formatUsd(amount);
+  return `${amount} ${currency}`;
 }
 
-function parseAntigravityTier(assistValue: unknown): string | undefined {
-  if (!assistValue || typeof assistValue !== "object") return undefined;
-  const record = assistValue as Record<string, unknown>;
-  for (const key of ["paidTier", "currentTier"]) {
-    const tier = record[key];
-    if (typeof tier === "string" && tier.trim() !== "") return tier.trim();
-    if (tier && typeof tier === "object") {
-      const t = tier as Record<string, unknown>;
-      const name = typeof t.name === "string" && t.name.trim() !== "" ? t.name.trim() : undefined;
-      const id = typeof t.id === "string" && t.id.trim() !== "" ? t.id.trim() : undefined;
-      if (name ?? id) return name ?? id;
-    }
-  }
-  return undefined;
-}
+/** Parse `GET https://api.numes.ai/api/v1/key`. */
+export function parseNumesKeyJson(value: unknown): NumesQuota | null {
+  if (!value || typeof value !== "object") return null;
+  const record = value as Record<string, unknown>;
+  const data =
+    record.data && typeof record.data === "object" && !Array.isArray(record.data)
+      ? (record.data as Record<string, unknown>)
+      : record;
 
-/** Parse `/v1internal:fetchAvailableModels` (and optional `/v1internal:loadCodeAssist`)
- * responses from Google Antigravity. Groups models sharing identical server-reported
- * `(family, remainingFraction, resetTime)` into shared pools, distinguishes missing
- * quota fields (unknown) from 0 remainingFraction (exhausted), and labels subscription
- * usage vs API-equivalent cost estimates. */
-export function parseAntigravityQuotaJson(modelsValue: unknown, assistValue?: unknown): AntigravityQuota | null {
-  if (!modelsValue || typeof modelsValue !== "object") return null;
-  const root = modelsValue as Record<string, unknown>;
-  const modelsRaw = root.models;
-  if (!modelsRaw || typeof modelsRaw !== "object" || Array.isArray(modelsRaw)) return null;
+  const looksLikeNumesKey =
+    "usage" in data || "limit" in data || "billing_currency" in data || "limit_remaining" in data;
+  if (!looksLikeNumesKey) return null;
 
-  const entries = Object.entries(modelsRaw as Record<string, unknown>).filter(([id, info]) => {
-    if (!info || typeof info !== "object" || Array.isArray(info)) return false;
-    if (!/^[a-z0-9][a-z0-9_.-]*$/i.test(id) || /^(MODEL_|chat_|tab_)/i.test(id) || /image/i.test(id)) return false;
-    const rec = info as Record<string, unknown>;
-    return rec.isInternal !== true && rec.disabled !== true && rec.apiProvider !== "API_PROVIDER_INTERNAL";
-  });
-
-  const planType = parseAntigravityTier(assistValue);
-  if (entries.length === 0 && !planType) return null;
-
-  interface PoolCandidate {
-    family: string;
-    labels: string[];
-    remainingFraction: number;
-    resetsAtMs?: number;
-  }
-
-  const pools = new Map<string, PoolCandidate>();
-  let unknownQuotaCount = 0;
-
-  for (const [modelId, rawInfo] of entries) {
-    const info = rawInfo as Record<string, unknown>;
-    const displayName = [info.displayName, info.label, info.modelName].find(
-      (v): v is string => typeof v === "string" && v.trim() !== "",
-    );
-    const label = displayName ?? modelId;
-    const family = antigravityPoolFamily(modelId, displayName);
-    const qi = info.quotaInfo && typeof info.quotaInfo === "object" ? (info.quotaInfo as Record<string, unknown>) : undefined;
-    const remRaw = qi ? finiteNumber(qi.remainingFraction) : undefined;
-    if (remRaw === undefined) {
-      unknownQuotaCount += 1;
-      continue;
-    }
-    const remainingFraction = Math.min(1, Math.max(0, remRaw));
-    const resetsAtMs = qi ? isoToMs(qi.resetTime) : undefined;
-    const key = `${family}:${remainingFraction.toFixed(4)}:${resetsAtMs ?? "none"}`;
-    const existing = pools.get(key);
-    if (existing) {
-      existing.labels.push(label);
-    } else {
-      pools.set(key, { family, labels: [label], remainingFraction, resetsAtMs });
-    }
-  }
-
-  const windows: AntigravityWindow[] = [];
-  for (const pool of pools.values()) {
-    const usedPercent = Math.min(100, Math.max(0, (1 - pool.remainingFraction) * 100));
-    const remainingPct = Math.max(0, 100 - Math.floor(usedPercent));
-    const title = pool.labels.length > 1 ? pool.family : pool.labels[0]!;
-    const usedText =
-      pool.remainingFraction <= 0
-        ? "100% used · exhausted"
-        : `${Math.floor(usedPercent)}% used · ${remainingPct}% left`;
-    windows.push({
-      title,
-      percent: usedPercent,
-      usedText,
-      resetsAtMs: pool.resetsAtMs,
-    });
-  }
+  const currency =
+    typeof data.billing_currency === "string" && data.billing_currency.trim() !== ""
+      ? data.billing_currency.trim().toUpperCase()
+      : "USD";
+  const disabled = data.disabled === true;
+  const limit = finiteNumber(data.limit);
+  const limitRemaining = finiteNumber(data.limit_remaining);
+  const limitReset = typeof data.limit_reset === "string" && data.limit_reset !== "" ? data.limit_reset : undefined;
+  const usage = finiteNumber(data.usage) ?? 0;
+  const usageDaily = finiteNumber(data.usage_daily);
+  const usageWeekly = finiteNumber(data.usage_weekly);
+  const usageMonthly = finiteNumber(data.usage_monthly);
+  const expiresAt = typeof data.expires_at === "string" && data.expires_at !== "" ? data.expires_at : undefined;
+  const label = typeof data.name === "string" && data.name !== "" ? data.name : undefined;
 
   const notes: string[] = [];
-  if (unknownQuotaCount > 0) {
-    notes.push(
-      windows.length === 0
-        ? `${unknownQuotaCount} model${unknownQuotaCount === 1 ? "" : "s"} available — quota remaining unknown (not reported by server)`
-        : `${unknownQuotaCount} model${unknownQuotaCount === 1 ? "" : "s"} with unknown quota remaining`,
-    );
-  }
-  notes.push(
-    planType
-      ? `Plan: ${planType} · Subscription quota (Usage tab $ are API-equivalent estimates)`
-      : "Subscription quota — Usage tab $ amounts are API-equivalent estimates",
-  );
+  if (disabled) notes.push("API key is disabled");
+
+  const spentParts = [formatNumesAmount(usage, currency) + " total"];
+  if (usageDaily !== undefined) spentParts.push(`${formatNumesAmount(usageDaily, currency)} today`);
+  if (usageWeekly !== undefined) spentParts.push(`${formatNumesAmount(usageWeekly, currency)} 7d`);
+  if (usageMonthly !== undefined) spentParts.push(`${formatNumesAmount(usageMonthly, currency)} 30d`);
+  const unlimitedSuffix = limit === undefined || limit <= 0 ? " (no key limit set)" : "";
+  notes.push(`Spent: ${spentParts.join(" · ")}${unlimitedSuffix}`);
+
+  if (expiresAt) notes.push(`Expires: ${expiresAt.slice(0, 10)}`);
 
   return {
     source: "live",
-    ...(planType ? { planType } : {}),
-    windows,
+    ...(label ? { label } : {}),
+    currency,
+    disabled,
+    ...(limit !== undefined ? { limit } : {}),
+    ...(limitRemaining !== undefined ? { limitRemaining } : {}),
+    ...(limitReset ? { limitReset } : {}),
+    usage,
+    ...(usageDaily !== undefined ? { usageDaily } : {}),
+    ...(usageWeekly !== undefined ? { usageWeekly } : {}),
+    ...(usageMonthly !== undefined ? { usageMonthly } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
     notes,
   };
 }
@@ -1740,7 +1682,7 @@ export interface QuotaRowData {
   codex: CodexQuota;
   go: GoQuota;
   xai: XaiQuota;
-  antigravity?: AntigravityQuota;
+  numes?: NumesQuota;
   /** Whether any opencode (Zen free tier) model shows usage in this project. */
   zenUsed: boolean;
   nowMs: number;
@@ -1820,22 +1762,22 @@ export function buildQuotaRows(data: QuotaRowData): UsageRow[] {
     rows.push({ kind: "info", text: xai.error ?? "xAI quota unavailable." });
   }
 
-  const antigravity = data.antigravity ?? { source: "unavailable" as const };
-  rows.push({ kind: "section", label: "Antigravity (Google)" });
-  if (antigravity.source === "live") {
-    for (const window of antigravity.windows) {
-      rows.push(
-        quotaLimitRow(
-          window.title,
-          pct(window.percent),
-          window.usedText,
-          window.resetsAtMs !== undefined ? formatResetsAt(window.resetsAtMs, nowMs) : "reset unknown",
-        ),
-      );
+  if (data.numes) {
+    rows.push({ kind: "section", label: "Numes" });
+    if (data.numes.source === "live") {
+      const { limit, limitRemaining, limitReset, usage, currency, notes } = data.numes;
+      if (limit !== undefined && limit > 0) {
+        const used = limitRemaining !== undefined ? Math.max(0, limit - limitRemaining) : usage;
+        const usedText =
+          limitRemaining !== undefined
+            ? `${formatNumesAmount(limitRemaining, currency)} remaining · of ${formatNumesAmount(limit, currency)}`
+            : `${formatNumesAmount(used, currency)} / ${formatNumesAmount(limit, currency)}`;
+        rows.push(quotaLimitRow("Key limit", pct((used / limit) * 100), usedText, limitReset ?? "key limit"));
+      }
+      for (const note of notes) rows.push({ kind: "info", text: note });
+    } else {
+      rows.push({ kind: "info", text: data.numes.error ?? "Numes quota unavailable." });
     }
-    for (const note of antigravity.notes) rows.push({ kind: "info", text: note });
-  } else {
-    rows.push({ kind: "info", text: antigravity.error ?? "Antigravity quota unavailable." });
   }
 
   if (data.zenUsed) {

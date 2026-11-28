@@ -7,15 +7,15 @@ import {
   formatResetsAt,
   GO_PLAN_LIMITS,
   mergeReports,
-  parseAntigravityQuotaJson,
   parseCodexUsageJson,
   parseGoUsageJson,
+  parseNumesKeyJson,
   parseXaiApiKeyJson,
   parseXaiBillingJson,
   TAB_LABELS,
 } from "../src/analyze.ts";
-import type { AntigravityQuota, CodexQuota, GoQuota, QuotaRowData, UsageRow, XaiQuota } from "../src/analyze.ts";
-import { fetchAntigravityUsage, resolveAntigravityCreds } from "../src/providers.ts";
+import type { CodexQuota, GoQuota, NumesQuota, QuotaRowData, UsageRow, XaiQuota } from "../src/analyze.ts";
+import { fetchNumesUsage, fetchXaiUsage } from "../src/providers.ts";
 
 const b64url = (s: string): string => Buffer.from(s).toString("base64url");
 const jwt = (payload: Record<string, unknown>): string => `${b64url("{}")}.${b64url(JSON.stringify(payload))}.${b64url("sig")}`;
@@ -243,95 +243,99 @@ describe("xAI quota parsing", () => {
   });
 });
 
-describe("antigravity quota parsing and fetch", () => {
-  test("groups shared model pools, distinguishes unknown vs exhausted quota, and labels subscription estimates", () => {
-    const quota = parseAntigravityQuotaJson(
-      {
-        models: {
-          "gemini-3.8-flash-low": {
-            displayName: "Gemini 3.8 Flash",
-            quotaInfo: { remainingFraction: 0.75, resetTime: "2026-08-17T15:00:00.000Z" },
-          },
-          "gemini-3.7-flash-low": {
-            displayName: "Gemini 3.7 Flash",
-            quotaInfo: { remainingFraction: 0.75, resetTime: "2026-08-17T15:00:00.000Z" },
-          },
-          "claude-sonnet-4-6": {
-            displayName: "Claude Sonnet 4.6",
-            quotaInfo: { remainingFraction: 0, resetTime: "2026-08-17T16:00:00.000Z" },
-          },
-          "gpt-oss-120b-medium": {
-            displayName: "GPT-OSS 120B",
-            quotaInfo: {},
-          },
-          "chat_internal": {
-            isInternal: true,
-            quotaInfo: { remainingFraction: 0.5 },
-          },
-        },
+describe("Numes quota parsing", () => {
+  test("parses unlimited USD /api/v1/key envelope", () => {
+    const quota = parseNumesKeyJson({
+      data: {
+        name: "pi agent",
+        billing_currency: "USD",
+        disabled: false,
+        limit: null,
+        limit_remaining: null,
+        limit_reset: null,
+        usage: 0,
+        usage_daily: 0,
+        usage_weekly: 0,
+        usage_monthly: 0,
       },
-      { currentTier: { name: "Standard" } },
-    );
-
-    expect(quota).not.toBeNull();
+    });
     expect(quota).toMatchObject({
       source: "live",
-      planType: "Standard",
-      windows: [
-        {
-          title: "Gemini Flash pool",
-          percent: 25,
-          usedText: "25% used · 75% left",
-          resetsAtMs: Date.parse("2026-08-17T15:00:00.000Z"),
-        },
-        {
-          title: "Claude Sonnet 4.6",
-          percent: 100,
-          usedText: "100% used · exhausted",
-          resetsAtMs: Date.parse("2026-08-17T16:00:00.000Z"),
-        },
-      ],
+      label: "pi agent",
+      currency: "USD",
+      disabled: false,
+      usage: 0,
+      notes: ["Spent: $0.00 total · $0.00 today · $0.00 7d · $0.00 30d (no key limit set)"],
+    });
+  });
+
+  test("parses limited USD key with remaining balance and reset", () => {
+    const quota = parseNumesKeyJson({
+      data: {
+        name: "work",
+        billing_currency: "USD",
+        disabled: false,
+        limit: 50,
+        limit_remaining: 37.5,
+        limit_reset: "monthly",
+        usage: 12.5,
+        usage_daily: 1.25,
+        usage_weekly: 4.5,
+        usage_monthly: 12.5,
+        expires_at: "2026-12-31T00:00:00Z",
+      },
+    });
+    expect(quota).toMatchObject({
+      source: "live",
+      currency: "USD",
+      limit: 50,
+      limitRemaining: 37.5,
+      limitReset: "monthly",
+      usage: 12.5,
       notes: [
-        "1 model with unknown quota remaining",
-        "Plan: Standard · Subscription quota (Usage tab $ are API-equivalent estimates)",
+        "Spent: $12.50 total · $1.25 today · $4.50 7d · $12.50 30d",
+        "Expires: 2026-12-31",
       ],
     });
   });
 
-  test("resolves credentials via Pi modelRegistry and fetches quota safely", async () => {
-    const creds = await resolveAntigravityCreds({
-      getApiKeyForProvider: async (provider) =>
-        provider === "antigravity"
-          ? JSON.stringify({ token: "synthetic-token", projectId: "synthetic-project" })
-          : undefined,
+  test("formats non-USD currency without $ prefix and flags disabled keys", () => {
+    const quota = parseNumesKeyJson({
+      data: {
+        billing_currency: "BTC",
+        disabled: true,
+        usage: 1500,
+      },
     });
-    expect(creds).toEqual({ accessToken: "synthetic-token", projectId: "synthetic-project" });
-    expect(await resolveAntigravityCreds(undefined)).toBeNull();
-
-    const live = await fetchAntigravityUsage(creds!, async (input) => {
-      if (String(input).includes("fetchAvailableModels")) {
-        return Response.json({
-          models: {
-            "gemini-3.8-flash-low": {
-              displayName: "Gemini 3.8 Flash",
-              quotaInfo: { remainingFraction: 0.6, resetTime: "2026-08-17T14:00:00.000Z" },
-            },
-          },
-        });
-      }
-      return Response.json({ currentTier: { name: "Pro" } });
-    });
-    expect(live).toMatchObject({
+    expect(quota).toMatchObject({
       source: "live",
-      planType: "Pro",
-      windows: [{ title: "Gemini 3.8 Flash", percent: 40, usedText: "40% used · 60% left" }],
+      currency: "BTC",
+      disabled: true,
+      notes: ["API key is disabled", "Spent: 1500 BTC total (no key limit set)"],
     });
+  });
 
-    const expired = await fetchAntigravityUsage(creds!, async () => new Response("unauthorized", { status: 401 }));
-    expect(expired).toEqual({
-      source: "unavailable",
-      error: "Antigravity token expired — run `/login antigravity` to refresh",
-    });
+  test("returns null for unusable Numes payloads", () => {
+    expect(parseNumesKeyJson(null)).toBeNull();
+    expect(parseNumesKeyJson({ data: { ok: true } })).toBeNull();
+  });
+
+  test("fetchNumesUsage handles 200, 401, and 500", async () => {
+    const prevFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ data: { billing_currency: "USD", usage: 2.5 } }), { status: 200 })) as typeof fetch;
+      const ok = await fetchNumesUsage("k");
+      expect(ok).toMatchObject({ source: "live", currency: "USD", usage: 2.5 });
+
+      globalThis.fetch = (async () => new Response("no", { status: 401 })) as typeof fetch;
+      expect(await fetchNumesUsage("k")).toEqual({ source: "unavailable", error: "Numes API key rejected (401)" });
+
+      globalThis.fetch = (async () => new Response("err", { status: 500 })) as typeof fetch;
+      expect(await fetchNumesUsage("k")).toEqual({ source: "unavailable", error: "Numes key endpoint returned HTTP 500" });
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
   });
 });
 
@@ -360,7 +364,6 @@ describe("quota rows", () => {
   };
   const goUnavailable: GoQuota = { source: "unavailable", windows: [], error: "No OpenCode Go API key" };
   const xaiUnavailable: XaiQuota = { source: "unavailable", error: "No xAI auth" };
-  const antigravityUnavailable: AntigravityQuota = { source: "unavailable", error: "No Antigravity auth" };
   const xaiLive: XaiQuota = {
     source: "live",
     mode: "subscription",
@@ -380,9 +383,8 @@ describe("quota rows", () => {
     go: GoQuota,
     zenUsed = false,
     xai: XaiQuota = xaiUnavailable,
-    antigravity: AntigravityQuota = antigravityUnavailable,
   ): UsageRow[] =>
-    buildQuotaRows({ codex, go, xai, antigravity, zenUsed, nowMs: NOW } satisfies QuotaRowData);
+    buildQuotaRows({ codex, go, xai, zenUsed, nowMs: NOW } satisfies QuotaRowData);
 
   test("renders live Codex + Go windows with plan identity and credits", () => {
     const rows = quotaRows(codexLive, goLive);
@@ -390,7 +392,6 @@ describe("quota rows", () => {
       "Codex (ChatGPT subscription)",
       "OpenCode Go",
       "xAI (Grok)",
-      "Antigravity (Google)",
     ]);
     const quota = rows.filter((r) => r.kind === "quota");
     expect(quota).toHaveLength(4);
@@ -415,7 +416,6 @@ describe("quota rows", () => {
     expect(info).toContain("Codex token expired — run `codex login`");
     expect(info).toContain("No OpenCode Go API key");
     expect(info).toContain("No xAI auth");
-    expect(info).toContain("No Antigravity auth");
   });
 
   test("renders live xAI subscription windows and prepaid notes", () => {
@@ -432,6 +432,40 @@ describe("quota rows", () => {
     const rows = quotaRows(codexLive, goLive, true);
     expect(rows.some((r) => r.kind === "section" && r.label === "Zen free tier")).toBe(true);
     expect(rows.some((r) => r.kind === "info" && r.text.includes("no quota"))).toBe(true);
+  });
+
+  test("renders live Numes limit + spent notes and unavailable hint when supplied", () => {
+    const numesLive: NumesQuota = {
+      source: "live",
+      currency: "USD",
+      disabled: false,
+      limit: 20,
+      limitRemaining: 15,
+      limitReset: "monthly",
+      usage: 5,
+      notes: ["Spent: $5.00 total"],
+    };
+    const liveRows = buildQuotaRows({ codex: codexLive, go: goLive, xai: xaiLive, numes: numesLive, zenUsed: false, nowMs: NOW });
+    expect(liveRows.some((r) => r.kind === "section" && r.label === "Numes")).toBe(true);
+    const limitRow = liveRows.find((r) => r.kind === "quota" && r.title === "Key limit");
+    expect(limitRow).toMatchObject({
+      kind: "quota",
+      title: "Key limit",
+      percent: 25,
+      usedText: "$15.00 remaining · of $20.00",
+      resetText: "monthly",
+    });
+    expect(liveRows.some((r) => r.kind === "info" && r.text === "Spent: $5.00 total")).toBe(true);
+
+    const unavailableRows = buildQuotaRows({
+      codex: codexLive,
+      go: goLive,
+      xai: xaiLive,
+      numes: { source: "unavailable", error: "No Numes API key" },
+      zenUsed: false,
+      nowMs: NOW,
+    });
+    expect(unavailableRows.some((r) => r.kind === "info" && r.text === "No Numes API key")).toBe(true);
   });
 });
 
